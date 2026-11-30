@@ -654,7 +654,12 @@ async def search_knowledge(req: KnowledgeSearchRequest):
         results.append({
             "doc": h["doc"],
             "score": h["score"],
-            "snippet": h["doc"].get("content", "")[:150] + "..."
+            "snippet": h["doc"].get("content", "")[:150] + "...",
+            "denseRank": h.get("denseRank"),
+            "denseScore": h.get("denseScore"),
+            "sparseRank": h.get("sparseRank"),
+            "sparseScore": h.get("sparseScore"),
+            "matchSource": h.get("matchSource"),
         })
 
     return {

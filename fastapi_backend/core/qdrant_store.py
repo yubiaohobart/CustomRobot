@@ -243,14 +243,61 @@ class QdrantKnowledgeStore:
         if not hits:
             return []
 
-        results = [
-            {
-                "id": hit.id,
-                "score": self._dense_cosine(dense_vec, hit),
-                "doc": hit.payload or {},
+        dense_only = self.client.query_points(
+            collection_name=self.collection_name,
+            query=dense_vec,
+            using="dense",
+            limit=recall_limit,
+            with_payload=False,
+            with_vectors=False,
+        ).points
+        dense_ranks = {
+            pt.id: (idx, round(float(pt.score), 4))
+            for idx, pt in enumerate(dense_only, start=1)
+        }
+
+        sparse_ranks: Dict[Any, tuple[int, float]] = {}
+        if sp_idx:
+            sparse_only = self.client.query_points(
+                collection_name=self.collection_name,
+                query=SparseVector(indices=sp_idx, values=sp_val),
+                using="sparse",
+                limit=recall_limit,
+                with_payload=False,
+                with_vectors=False,
+            ).points
+            sparse_ranks = {
+                pt.id: (idx, round(float(pt.score), 4))
+                for idx, pt in enumerate(sparse_only, start=1)
             }
-            for hit in hits
-        ]
+
+        results = []
+        for hit in hits:
+            d_rank, d_score = dense_ranks.get(hit.id, (None, None))
+            s_rank, s_score = sparse_ranks.get(hit.id, (None, None))
+            dense_score = d_score if d_score is not None else self._dense_cosine(dense_vec, hit)
+
+            if d_rank is not None and s_rank is not None:
+                match_source = f"Dense #{d_rank} + Sparse #{s_rank} (RRF融合)"
+            elif s_rank is not None:
+                match_source = f"Sparse #{s_rank} (词法精确召回)"
+            elif d_rank is not None:
+                match_source = f"Dense #{d_rank} (语义召回)"
+            else:
+                match_source = "RRF 混合召回"
+
+            results.append(
+                {
+                    "id": hit.id,
+                    "score": dense_score,
+                    "denseRank": d_rank,
+                    "denseScore": dense_score,
+                    "sparseRank": s_rank,
+                    "sparseScore": s_score,
+                    "matchSource": match_source,
+                    "doc": hit.payload or {},
+                }
+            )
 
         if score_threshold > 0:
             results = [item for item in results if item["score"] >= score_threshold]

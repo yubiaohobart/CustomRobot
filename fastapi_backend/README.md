@@ -88,7 +88,7 @@ QDRANT_LOCATION=":memory:"                   # 纯内存模式，随应用秒级
 QDRANT_COLLECTION="xx_mall_faq"
 
 # 业务判定阈值
-SIMILARITY_THRESHOLD=0.65                    # 低于此分流转人工或提示低置信度
+SIMILARITY_THRESHOLD=0.50                    # 低于此分流转人工或提示低置信度
 TOP_K_RETRIEVAL=3
 ```
 

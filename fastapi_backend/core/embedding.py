@@ -8,23 +8,34 @@ BGE-M3 向量嵌入模型引擎 (BGE-M3 Embedding Engine)
 """
 
 from collections import Counter
+import logging
 import math
 import re
 import threading
 from typing import List, Dict, Any, Optional, Tuple
 import zlib
 import httpx
+import jieba
 from config import settings
+
+jieba.setLogLevel(logging.WARNING)
 
 _UNIT_NUM_RE = re.compile(r"\d+(?:\.\d+)?[a-z\u4e00-\u9fff]{1,4}")
 _ALNUM_RE = re.compile(r"[a-z0-9]+")
-_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_VALID_TOKEN_RE = re.compile(r"^[\u4e00-\u9fffa-z0-9]+$")
+_STOPWORDS = frozenset({
+    "的", "了", "呢", "吧", "啊", "呀", "吗", "嘛", "哦", "嗯", "着", "过",
+    "得", "地", "之", "与", "及", "等", "并", "或", "而", "被", "把", "给",
+    "让", "向", "往", "从", "对", "于", "为", "以", "在", "是", "有", "和",
+    "就", "都", "也", "还", "很", "太", "更", "最", "这", "那", "哪", "什么",
+    "怎么", "如何", "请问", "可以", "能", "想", "要", "我", "你", "他", "她", "它",
+})
 
 
 def build_sparse_vector(text: str) -> Tuple[List[int], List[float]]:
     """
     构造适配 Qdrant Sparse(IDF) 的词法稀疏向量：
-    提取数字+单位（如 15天、48小时）、英文词元及中文单字/双字切片，计算 sublinear TF 权重。
+    结合 jieba 搜索引擎分词、数字+单位（如 15天、48小时）与英文数字词元，计算 sublinear TF 权重。
     """
     lowered = (text or "").strip().lower()
     if not lowered:
@@ -33,9 +44,10 @@ def build_sparse_vector(text: str) -> Tuple[List[int], List[float]]:
     tokens: List[str] = []
     tokens.extend(_UNIT_NUM_RE.findall(lowered))
     tokens.extend(_ALNUM_RE.findall(lowered))
-    for span in _CJK_SPAN_RE.findall(lowered):
-        tokens.extend(span)
-        tokens.extend(span[i : i + 2] for i in range(len(span) - 1))
+    for tok in jieba.cut_for_search(lowered):
+        cleaned = tok.strip()
+        if cleaned and cleaned not in _STOPWORDS and _VALID_TOKEN_RE.match(cleaned):
+            tokens.append(cleaned)
 
     if not tokens:
         return [], []

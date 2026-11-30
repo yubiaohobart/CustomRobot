@@ -16,6 +16,11 @@ export interface SearchResult {
   doc: KnowledgeDoc;
   score: number;
   snippet: string;
+  denseRank?: number | null;
+  denseScore?: number;
+  sparseRank?: number | null;
+  sparseScore?: number | null;
+  matchSource?: string;
 }
 
 export interface StepTraceItem {

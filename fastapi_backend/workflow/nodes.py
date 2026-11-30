@@ -168,6 +168,8 @@ async def qdrant_retrieve_node(state: AgentState) -> Dict[str, Any]:
     hits = await asyncio.to_thread(qdrant_store.similarity_search, query, k=settings.TOP_K_RETRIEVAL)
     top_score = hits[0]["score"] if hits else 0.0
     top_title = hits[0]["doc"].get("title", "无直接匹配") if hits else "无"
+    top_channel = hits[0].get("matchSource", "") if hits else ""
+    sparse_floor = max(0.35, settings.SIMILARITY_THRESHOLD - 0.12)
 
     formatted_hits: List[Hit] = [
         {
@@ -178,13 +180,15 @@ async def qdrant_retrieve_node(state: AgentState) -> Dict[str, Any]:
         }
         for i, h in enumerate(hits)
         if h.get("score", 0.0) >= settings.SIMILARITY_THRESHOLD
+        or (h.get("sparseRank") == 1 and h.get("score", 0.0) >= sparse_floor)
     ]
 
     duration = int((time.time() - t0) * 1000)
+    channel_tag = f" [{top_channel}]" if top_channel else ""
     return {
         "hits": formatted_hits,
         "trace": [
-            f"qdrant_retrieve: hits={len(formatted_hits)}, top_score={top_score:.2f}, 最佳=《{top_title}》 ({duration}ms)"
+            f"qdrant_retrieve: hits={len(formatted_hits)}, top_score={top_score:.2f}, 最佳=《{top_title}》{channel_tag} ({duration}ms)"
         ],
     }
 
@@ -268,9 +272,8 @@ def router_after_order_query(state: AgentState) -> str:
 def router_after_retrieval(state: AgentState) -> str:
     """向量检索后的路由：低分情绪预警转人工；常规未知咨询且无任何知识/订单依据时也转人工防大模型幻觉"""
     hits = state.get("hits", [])
-    top_score = hits[0]["score"] if hits else 0.0
     sentiment = state.get("sentiment", "neutral")
-    if top_score < settings.SIMILARITY_THRESHOLD and sentiment in ("frustrated", "angry"):
+    if not hits and sentiment in ("frustrated", "angry"):
         return "human_escalation"
     effective_query = state.get("rewritten_query") or state.get("user_message", "")
     if (

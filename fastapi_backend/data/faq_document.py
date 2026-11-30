@@ -52,6 +52,7 @@ def _compute_chunk_hash(chunk: Dict[str, Any]) -> str:
             "content": chunk["content"],
             "tags": chunk["tags"],
             "keywords": chunk["keywords"],
+            "sparse_tokenizer": "jieba_v1",
         },
         sort_keys=True,
         ensure_ascii=False,

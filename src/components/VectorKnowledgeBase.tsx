@@ -281,20 +281,36 @@ export const VectorKnowledgeBase: React.FC = () => {
         {/* Search Results Display */}
         {searchResults.length > 0 && (
           <div className="mt-4 pt-4 border-t border-slate-100 space-y-2.5">
-            <div className="text-xs font-semibold text-slate-700">余弦相似度召回结果 (Top Ranked Chunks):</div>
+            <div className="text-xs font-semibold text-slate-700">Hybrid RRF 混合召回结果 (Dense 语义 + Sparse IDF 词法融合):</div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {searchResults.map((res, i) => (
-                <div key={i} className="p-3 bg-indigo-50/50 rounded-xl border border-indigo-100 text-xs space-y-1">
-                  <div className="flex items-center justify-between">
+                <div key={i} className="p-3 bg-indigo-50/50 rounded-xl border border-indigo-100 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-800">{res.doc.title}</span>
-                    <span className="px-2 py-0.5 bg-indigo-600 text-white font-mono text-[10px] rounded-full">
-                      {(res.score * 100).toFixed(1)}% 匹配度
+                    <span className="px-2 py-0.5 bg-indigo-600 text-white font-mono text-[10px] rounded-full shrink-0">
+                      {(res.score * 100).toFixed(1)}% 语义分
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 font-mono">
+                      Dense {res.denseRank ? `#${res.denseRank}` : "未进TopK"} · {((res.denseScore ?? res.score) * 100).toFixed(1)}%
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded font-mono ${
+                        res.sparseRank
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-slate-100 text-slate-500"
+                      }`}
+                    >
+                      {res.sparseRank
+                        ? `Sparse #${res.sparseRank} · IDF ${(res.sparseScore ?? 0).toFixed(2)}`
+                        : "Sparse 未命中"}
                     </span>
                   </div>
                   <p className="text-slate-600 leading-relaxed text-[11px] line-clamp-3">{res.doc.content}</p>
                   <div className="pt-1 flex items-center justify-between text-[10px] text-slate-400">
                     <span>分类: {res.doc.category}</span>
-                    <span>文档ID: {res.doc.id}</span>
+                    <span>{res.matchSource || `文档ID: ${res.doc.id}`}</span>
                   </div>
                 </div>
               ))}

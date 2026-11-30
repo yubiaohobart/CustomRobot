@@ -615,14 +615,14 @@ export const CustomerChatView: React.FC<CustomerChatViewProps> = ({
               );
             }
 
-            // Low confidence check (< 0.65) or explicit transfer indicator
+            // Low confidence check (< 0.50) or explicit transfer indicator
             const confScore = msg.aiMeta?.confidenceScore;
             const references = msg.aiMeta?.references;
             const stepTrace = msg.aiMeta?.stepTrace;
             const orderCard = msg.card?.type === "order" ? msg.card.order : undefined;
             const refundCard = msg.card?.type === "refund_confirm" ? msg.card : undefined;
             const refundAmount = refundCard?.paidAmount;
-            const isLowConfidence = msg.role === "assistant" && confScore !== undefined && confScore < 0.65;
+            const isLowConfidence = msg.role === "assistant" && confScore !== undefined && confScore < 0.5;
 
             return (
               <div
