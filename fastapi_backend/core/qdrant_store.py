@@ -317,6 +317,26 @@ class QdrantKnowledgeStore:
             results = [item for item in results if item["score"] >= score_threshold]
         return results
 
+    @staticmethod
+    def format_filtered_hits(
+        raw_hits: List[Dict[str, Any]],
+        threshold: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """统一阈值过滤与 Hit 结构格式化（供快路径 qdrant_retrieve 与慢路径 search_knowledge 复用）"""
+        floor = settings.SIMILARITY_THRESHOLD if threshold is None else threshold
+        sparse_floor = max(0.35, floor - 0.12)
+        return [
+            {
+                "id": str(h.get("id") or h["doc"].get("id", f"hit_{i}")),
+                "title": h["doc"].get("title", ""),
+                "score": round(float(h.get("score", 0.0)), 4),
+                "snippet": h["doc"].get("content", ""),
+            }
+            for i, h in enumerate(raw_hits)
+            if h.get("score", 0.0) >= floor
+            or (h.get("sparseRank") == 1 and h.get("score", 0.0) >= sparse_floor)
+        ]
+
     def list_all_documents(self) -> List[Dict[str, Any]]:
         """获取当前知识库中的全部切片 Payload"""
         self._ensure_ready()

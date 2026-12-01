@@ -61,6 +61,18 @@ _COREFERENCE_RE = re.compile(
     r"(刚才|前面|上面|之前|这单|那单|这个|那个|这件|那件|退掉吧|算了|它们|它能|它怎么|把它|退它)"
 )
 
+# 慢路径多意图连接词与跨域能力域词表（Fast DAG vs Bounded Tool-Calling Slow Path）
+_MULTI_INTENT_CONNECTOR_RE = re.compile(r"(顺便|另外|顺带|同时|并且|以及|还有|除了)")
+_NEGATED_REFUND_RE = re.compile(r"(不是要退\S{0,4}|不想退\S{0,4}|不要退\S{0,4}|不退款|不退货|并非退\S{0,4})")
+_ORDER_OWNERSHIP_RE = re.compile(r"(?:我的|我买的|刚买的|买的这|这单|那单|这件|那件)")
+_ORDER_EXPLICIT_KEYWORDS = ("订单", "物流", "快递", "运单", "发货", "到哪", "签收", "包裹")
+_ORDER_ELIGIBILITY_KWS = ("过7天", "过了7天", "超过7天", "几天了", "退货期", "符合退货", "还能退", "能不能退", "还保修", "坏了", "还没到", "没收到")
+_SLOW_PATH_DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "policy": ("运费", "谁出", "谁付", "包邮", "免运费", "7天", "七天", "无理由", "到账", "质检", "工作日", "特殊商品", "定制", "生鲜"),
+    "warranty": ("保修", "联保", "维修", "换新", "质保", "进水", "摔坏", "15天"),
+    "refund": ("申请退款", "我要退款", "办理退款", "退货退款", "申请退货", "退掉", "退钱"),
+}
+
 # 规范化订单号正则
 _ORDER_ID_PATTERN = re.compile(r"\bORD[-_]?\d{4}[-_]?\d{4,6}\b|\bORD[-_]?\d{5,6}\b", re.IGNORECASE)
 
@@ -143,6 +155,7 @@ class IntentAnalysisResult:
     rewritten_query: str
     top_candidates: List[Tuple[str, float]] = field(default_factory=list)
     query_vector: Optional[List[float]] = field(default=None, repr=False)
+    needs_tool_agent: bool = False
 
 
 class IntentService:
@@ -158,6 +171,57 @@ class IntentService:
     def _is_policy_refund_conflict(intent: str, msg_lower: str) -> bool:
         """若判定为直接退款但命中政策/时效保护词，则需保护避免误弹退款卡片"""
         return intent == "退款申请与审批" and any(k in msg_lower for k in _POLICY_GUARD_KEYWORDS)
+
+    @classmethod
+    def _is_slow_path_query(cls, raw_msg: str, rewritten_query: str = "") -> bool:
+        """基于跨域能力域组合与连接词判断是否属于多意图/跨系统取证慢路径查询"""
+        msg_lower = (raw_msg or "").lower()
+        combined = f"{msg_lower} {(rewritten_query or '').lower()}"
+        has_negated_refund = bool(_NEGATED_REFUND_RE.search(msg_lower))
+        cleaned_for_refund = _NEGATED_REFUND_RE.sub("", combined) if has_negated_refund else combined
+
+        matched_domains = set()
+        # 订单域需命中明确订单号/物流关键词，或具备个人归属词搭配售后状态/资格词，避免纯商品名科普误入慢路径
+        if (
+            _ORDER_ID_PATTERN.search(cleaned_for_refund)
+            or any(k in cleaned_for_refund for k in _ORDER_EXPLICIT_KEYWORDS)
+            or (
+                bool(_ORDER_OWNERSHIP_RE.search(cleaned_for_refund))
+                and any(e in cleaned_for_refund for e in _ORDER_ELIGIBILITY_KWS)
+            )
+        ):
+            matched_domains.add("order")
+
+        for domain, kws in _SLOW_PATH_DOMAIN_KEYWORDS.items():
+            haystack = cleaned_for_refund if domain == "refund" else combined
+            if any(k in haystack for k in kws):
+                matched_domains.add(domain)
+
+        if len(matched_domains) < 2:
+            return False
+        has_connector = bool(_MULTI_INTENT_CONNECTOR_RE.search(msg_lower))
+        if has_connector or len(matched_domains) >= 3:
+            return True
+        return "order" in matched_domains and "warranty" in matched_domains
+
+    @classmethod
+    def _should_route_to_tool_agent(
+        cls,
+        raw_msg: str,
+        rewritten_query: str,
+        intent: str,
+        route_source: str,
+    ) -> bool:
+        """
+        快慢双路径分流判定：
+        - 80% 单意图/确定性请求走高速 DAG（False）
+        - 命中跨域多意图（如同时查订单/核验保修资格/查政策）且具备 LLM 能力时进入 Bounded Tool-Calling 慢路径（True）
+        """
+        if not settings.DEEPSEEK_API_KEY.strip():
+            return False
+        if intent in ("handoff", "常规售后咨询") or route_source in ("L0_CONFIRM", "L0_HANDOFF", "L0_CHITCHAT", "L1_SEMANTIC"):
+            return False
+        return cls._is_slow_path_query(raw_msg, rewritten_query)
 
     def detect_sentiment(self, msg: str, explicit_handoff: bool) -> str:
         msg_lower = msg.lower()
@@ -386,7 +450,8 @@ class IntentService:
         l1_computed = False
         l1_input = self._build_l1_query_text(raw_msg, prior_messages, is_elliptical_followup)
 
-        if raw_msg and not has_complex_signal and not is_elliptical_followup:
+        is_slow_path_candidate = bool(settings.DEEPSEEK_API_KEY.strip()) and self._is_slow_path_query(raw_msg)
+        if raw_msg and not has_complex_signal and not is_elliptical_followup and not is_slow_path_candidate:
             ranked_candidates, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
             l1_computed = True
             top_intent, top_score = ranked_candidates[0] if ranked_candidates else ("常规售后咨询", 0.0)
@@ -422,6 +487,9 @@ class IntentService:
         if l2_res is not None:
             rewritten = l2_res["rewritten_query"]
             reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg and rewritten == raw_msg) else None
+            use_slow_agent = self._should_route_to_tool_agent(
+                raw_msg, rewritten, l2_res["intent"], "L2_LLM"
+            )
             return IntentAnalysisResult(
                 intent=l2_res["intent"],
                 sentiment=l2_res["sentiment"],
@@ -430,6 +498,7 @@ class IntentService:
                 rewritten_query=rewritten,
                 top_candidates=ranked_candidates[:3],
                 query_vector=reusable_vec,
+                needs_tool_agent=use_slow_agent,
             )
 
         # --- 离线/无 Key 兜底：优先命中确定性业务规则，其次按需回退 L1 向量阈值 ---

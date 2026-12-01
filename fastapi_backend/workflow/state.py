@@ -78,4 +78,5 @@ class AgentState(InputState, OutputState, total=False):
     """
     rewritten_query: Optional[str]
     query_embedding: Optional[List[float]]
+    needs_tool_agent: bool
     trace: Annotated[List[str], trace_reducer]

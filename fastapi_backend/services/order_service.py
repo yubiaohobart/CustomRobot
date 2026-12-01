@@ -496,6 +496,50 @@ class OrderService:
         target_order = self.get_owned_order(order_id, user_profile)
         return self.format_order_summary_text(target_order) if target_order else ""
 
+    def check_after_sales_eligibility(
+        self,
+        order_id_or_keyword: str,
+        user_profile: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """只读核验订单的 7 天退货期、运费补贴、15 天换新/1 年联保与退款审核门槛"""
+        order = self.detect_and_query_order(order_id_or_keyword, user_profile)
+        if not order:
+            return {
+                "found": False,
+                "message": "未找到归属当前客户的对应订单，无法精确核验订单级售后时效；可依据商城通用政策答复。",
+            }
+
+        oid = order.get("orderId", "")
+        after_sale = order.get("afterSales") or {}
+        signed_days = int(after_sale.get("signedDays") or 0)
+        can_return_7d = bool(after_sale.get("canReturn7Days", False))
+        return_days_remaining = int(after_sale.get("returnDaysRemaining") or 0)
+        amount, amount_cents = _calc_refund_amount_cents(order)
+        limit_cents = settings.auto_refund_limit_cents
+        profile = user_profile or {}
+        vip_level = str(profile.get("vipLevel") or profile.get("tier") or "普通会员")
+        is_vip_free_shipping = any(k in vip_level.upper() for k in ("GOLD", "DIAMOND", "黄金", "钻石", "VIP"))
+
+        within_15d_exchange = 0 <= signed_days <= 15
+        items_titles = [it.get("title", "") for it in (order.get("items") or []) if it.get("title")]
+
+        return {
+            "found": True,
+            "orderId": oid,
+            "status": order.get("status"),
+            "statusText": order.get("statusText"),
+            "items": items_titles,
+            "paidAmount": amount,
+            "signedDays": signed_days,
+            "canReturn7Days": can_return_7d,
+            "returnDaysRemaining": return_days_remaining,
+            "returnPolicy": after_sale.get("returnPolicy") or ("支持7天无理由退换货" if can_return_7d else "已超出7天无理由或属特殊商品"),
+            "within15DaysHardwareExchange": within_15d_exchange,
+            "warrantyPolicy": after_sale.get("warrantyPolicy") or "全系电子产品享有1年全国联保（人为摔落/进水/私自拆修除外）",
+            "shippingSubsidy": after_sale.get("shippingSubsidy") or ("黄金/钻石会员享平台退货运费补贴" if is_vip_free_shipping else "质量问题公司承担运费，个人原因买家自理"),
+            "refundTier": "AUTO_INSTANT (<" + settings.auto_refund_limit_text + "元)" if amount_cents < limit_cents else "HUMAN_AUDIT (>=" + settings.auto_refund_limit_text + "元需人工确认)",
+        }
+
 
 # 全局单例
 order_service = OrderService()

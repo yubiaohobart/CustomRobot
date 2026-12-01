@@ -77,6 +77,10 @@ class Settings(BaseModel):
     L1_RETRY_COOLDOWN_SEC: float = float(os.getenv("L1_RETRY_COOLDOWN_SEC", "60.0"))
     L1_FAILURE_THRESHOLD: int = int(os.getenv("L1_FAILURE_THRESHOLD", "3"))
 
+    # 快慢双路径 Bounded Tool-Calling 慢路径安全边界配置
+    AGENT_MAX_STEPS: int = int(os.getenv("AGENT_MAX_STEPS", "3"))
+    AGENT_TOOL_TIMEOUT_SECONDS: float = float(os.getenv("AGENT_TOOL_TIMEOUT_SECONDS", "12.0"))
+
     # Redis 分布式会话锁配置 (Redis 7.2.3)
     REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     SESSION_LOCK_TIMEOUT_SECONDS: float = float(os.getenv("SESSION_LOCK_TIMEOUT_SECONDS", "5.0"))

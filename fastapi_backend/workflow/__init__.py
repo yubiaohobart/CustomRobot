@@ -13,6 +13,7 @@ from .nodes import (
     qdrant_retrieve_node,
     deepseek_generate_node,
     human_escalation_node,
+    bounded_agent_node,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "qdrant_retrieve_node",
     "deepseek_generate_node",
     "human_escalation_node",
+    "bounded_agent_node",
 ]

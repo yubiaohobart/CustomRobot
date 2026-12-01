@@ -58,6 +58,18 @@ class LLMResult:
     reasoning_content: Optional[str] = None
 
 
+@dataclass(slots=True)
+class ToolChatResult:
+    """支持 OpenAI Function Calling 工具调用的异步响应结构"""
+
+    ok: bool
+    content: str = ""
+    tool_calls: Optional[List[Dict[str, Any]]] = None
+    assistant_message: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    latency_ms: int = 0
+
+
 def build_service_system_prompt(
     *,
     mode: PromptMode = "customer",
@@ -167,7 +179,7 @@ class DeepSeekLLMClient:
         )
 
     @staticmethod
-    def _extract_recent_turns(
+    def extract_recent_turns(
         recent_messages: Optional[List[Dict[str, Any]]],
         *,
         current_user_message: str = "",
@@ -194,29 +206,23 @@ class DeepSeekLLMClient:
             turns.pop()
         return turns[-max_history:]
 
-    async def chat(
+    async def _raw_completion(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         *,
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[str] = None,
         timeout: Optional[float] = None,
-        log_prompt_chars: Optional[int] = None,
-    ) -> LLMResult:
-        """底层对话调用原语，由 AsyncOpenAI 托管连接池与自动退避重试"""
+    ) -> Tuple[Optional[Any], str, int, Optional[str], Optional[str]]:
+        """共享底层 completions.create 调用原语，返回 (resp, target_model, latency_ms, error_code, http_error_detail)"""
         target_model = model or self._model or settings.DEEPSEEK_MODEL
-        prompt_chars = log_prompt_chars if log_prompt_chars is not None else sum(len(m.get("content", "")) for m in messages)
-
         api_key = (self._api_key if self._api_key is not None else settings.DEEPSEEK_API_KEY).strip()
         if not api_key:
-            cprint.llm(target_model, prompt_chars, 0.0, is_fallback=True)
-            return self._fallback(
-                "智能大模型服务暂未配置 API Key，请先配置 DEEPSEEK_API_KEY 或点击转接人工客服为您处理。",
-                "MISSING_API_KEY",
-                target_model,
-            )
+            return None, target_model, 0, "MISSING_API_KEY", None
 
         base_url = (self._base_url if self._base_url is not None else settings.DEEPSEEK_BASE_URL).rstrip("/")
         default_timeout = self._timeout if self._timeout is not None else settings.LLM_TIMEOUT_SECONDS
@@ -233,58 +239,87 @@ class DeepSeekLLMClient:
             kwargs["temperature"] = temperature if temperature is not None else (self._temperature if self._temperature is not None else settings.DEEPSEEK_TEMPERATURE)
             if response_format is not None:
                 kwargs["response_format"] = response_format
+            if tools:
+                kwargs["tools"] = tools
+                if tool_choice is not None:
+                    kwargs["tool_choice"] = tool_choice
 
         t_req = time.time()
         try:
             client = await self._get_client(api_key, base_url, default_timeout)
             resp = await client.chat.completions.create(**kwargs, timeout=req_timeout)
-            latency = time.time() - t_req
-            latency_ms = int(latency * 1000)
-
-            msg = resp.choices[0].message if resp.choices else None
-            reply = ((msg.content if msg else "") or "").strip()
-            reasoning = (getattr(msg, "reasoning_content", None) or "").strip() or None
-            usage = resp.usage.model_dump() if resp.usage is not None else None
-            resp_model = resp.model or target_model
-
-            if not reply:
-                cprint.error("DeepSeek API 返回内容为空")
-                return self._fallback(
-                    "抱歉，智能客服暂时未能生成有效回复，请稍后重试或联系人工客服。",
-                    "EMPTY_CONTENT",
-                    resp_model,
-                    latency_ms=latency_ms,
-                    usage=usage,
-                    reasoning_content=reasoning,
-                )
-
-            cprint.llm(target_model, prompt_chars, latency, is_fallback=False)
-            return LLMResult(
-                content=reply,
-                ok=True,
-                latency_ms=latency_ms,
-                usage=usage,
-                model=resp_model,
-                reasoning_content=reasoning,
-            )
+            return resp, target_model, int((time.time() - t_req) * 1000), None, None
         except APIStatusError as exc:
             latency_ms = int((time.time() - t_req) * 1000)
             cprint.error(f"DeepSeek API 响应异常 (HTTP {exc.status_code}): {exc.message[:160]}")
-            return self._fallback(
-                f"抱歉，智能客服服务响应异常 (HTTP {exc.status_code})，请稍后再试或联系人工客服为您处理。",
-                f"HTTP_{exc.status_code}",
-                target_model,
-                latency_ms=latency_ms,
-            )
+            return None, target_model, latency_ms, f"HTTP_{exc.status_code}", f"(HTTP {exc.status_code})"
         except Exception as exc:
             latency_ms = int((time.time() - t_req) * 1000)
             cprint.error(f"DeepSeek 网络请求异常: {exc}")
+            return None, target_model, latency_ms, type(exc).__name__, None
+
+    async def chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+        log_prompt_chars: Optional[int] = None,
+    ) -> LLMResult:
+        """底层对话调用原语，由 AsyncOpenAI 托管连接池与自动退避重试"""
+        prompt_chars = log_prompt_chars if log_prompt_chars is not None else sum(len(m.get("content", "")) for m in messages)
+        resp, target_model, latency_ms, err_code, http_detail = await self._raw_completion(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            timeout=timeout,
+        )
+        if err_code == "MISSING_API_KEY":
+            cprint.llm(target_model, prompt_chars, 0.0, is_fallback=True)
             return self._fallback(
-                "抱歉，与智能客服大模型通信遇到异常，请稍后重试或联系人工客服。",
-                type(exc).__name__,
+                "智能大模型服务暂未配置 API Key，请先配置 DEEPSEEK_API_KEY 或点击转接人工客服为您处理。",
+                err_code,
                 target_model,
-                latency_ms=latency_ms,
             )
+        if err_code is not None:
+            fallback_msg = (
+                f"抱歉，智能客服服务响应异常 {http_detail}，请稍后再试或联系人工客服为您处理。"
+                if http_detail
+                else "抱歉，与智能客服大模型通信遇到异常，请稍后重试或联系人工客服。"
+            )
+            return self._fallback(fallback_msg, err_code, target_model, latency_ms=latency_ms)
+
+        msg = resp.choices[0].message if resp.choices else None
+        reply = ((msg.content if msg else "") or "").strip()
+        reasoning = (getattr(msg, "reasoning_content", None) or "").strip() or None
+        usage = resp.usage.model_dump() if resp.usage is not None else None
+        resp_model = resp.model or target_model
+
+        if not reply:
+            cprint.error("DeepSeek API 返回内容为空")
+            return self._fallback(
+                "抱歉，智能客服暂时未能生成有效回复，请稍后重试或联系人工客服。",
+                "EMPTY_CONTENT",
+                resp_model,
+                latency_ms=latency_ms,
+                usage=usage,
+                reasoning_content=reasoning,
+            )
+
+        cprint.llm(target_model, prompt_chars, latency_ms / 1000.0, is_fallback=False)
+        return LLMResult(
+            content=reply,
+            ok=True,
+            latency_ms=latency_ms,
+            usage=usage,
+            model=resp_model,
+            reasoning_content=reasoning,
+        )
 
     async def chat_json(
         self,
@@ -346,7 +381,7 @@ class DeepSeekLLMClient:
             business_facts=business_facts,
             order_id=order_id,
         )
-        turns = self._extract_recent_turns(recent_messages, current_user_message=user_message)
+        turns = self.extract_recent_turns(recent_messages, current_user_message=user_message)
         messages = [{"role": "system", "content": system_prompt}, *turns, {"role": "user", "content": user_message}]
         return await self.chat(
             messages,
@@ -375,7 +410,7 @@ class DeepSeekLLMClient:
         )
         history_lines = [
             f"{'客户' if t['role'] == 'user' else '客服'}: {t['content'][:160]}"
-            for t in self._extract_recent_turns(recent_messages, current_user_message=user_message, max_history=4)
+            for t in self.extract_recent_turns(recent_messages, current_user_message=user_message, max_history=4)
         ]
 
         system_prompt = _INTENT_CLASSIFY_SYSTEM_PROMPT.format(
@@ -406,6 +441,58 @@ class DeepSeekLLMClient:
             max_tokens=220,
             timeout=min(default_timeout, 12.0),
             validator=_validate,
+        )
+
+    async def chat_with_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[str] = "auto",
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> ToolChatResult:
+        """支持标准 Function Calling 的异步对话原语，供 Bounded Tool-Calling 慢路径调用"""
+        resp, _, latency_ms, err_code, _ = await self._raw_completion(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+            timeout=timeout,
+        )
+        if err_code is not None:
+            return ToolChatResult(ok=False, error=err_code, latency_ms=latency_ms)
+
+        msg = resp.choices[0].message if resp.choices else None
+        content = ((msg.content if msg else "") or "").strip()
+        raw_tool_calls = getattr(msg, "tool_calls", None) or []
+        parsed_calls: List[Dict[str, Any]] = [
+            {
+                "id": getattr(tc, "id", ""),
+                "type": "function",
+                "function": {
+                    "name": getattr(fn, "name", "") if fn else "",
+                    "arguments": getattr(fn, "arguments", "{}") if fn else "{}",
+                },
+            }
+            for tc in raw_tool_calls
+            if (fn := getattr(tc, "function", None)) is not None or True
+        ]
+
+        assistant_msg: Dict[str, Any] = {"role": "assistant", "content": content}
+        if parsed_calls:
+            assistant_msg["tool_calls"] = parsed_calls
+
+        return ToolChatResult(
+            ok=True,
+            content=content,
+            tool_calls=parsed_calls or None,
+            assistant_message=assistant_msg,
+            latency_ms=latency_ms,
         )
 
 

@@ -9,6 +9,7 @@ import time
 from langgraph.types import interrupt
 
 from .state import AgentState, Hit, RefundDraft
+from .tool_agent import run_bounded_tool_agent
 from core.qdrant_store import qdrant_store
 from core.llm import deepseek_client
 from services.intent_service import intent_service
@@ -59,12 +60,15 @@ async def analyze_query_node(state: AgentState) -> Dict[str, Any]:
         else ""
     )
 
+    path_tag = " [慢路径:BoundedAgent]" if nlu_res.needs_tool_agent else ""
+
     # PostgreSQL Checkpointer 会持久化同 thread_id 的历史状态，每轮入口复位瞬态输出字段以防跨轮污染
     return {
         "intent": nlu_res.intent,
         "sentiment": nlu_res.sentiment,
         "rewritten_query": nlu_res.rewritten_query,
         "query_embedding": nlu_res.query_vector,
+        "needs_tool_agent": nlu_res.needs_tool_agent,
         "order_id": None,
         "refund": None,
         "reply": None,
@@ -73,7 +77,7 @@ async def analyze_query_node(state: AgentState) -> Dict[str, Any]:
         "hits": [],
         "trace": [
             "__RESET__",
-            f"analyze_query: [{nlu_res.route_source}] 意图={nlu_res.intent} (置信度={nlu_res.confidence:.2f}), "
+            f"analyze_query: [{nlu_res.route_source}]{path_tag} 意图={nlu_res.intent} (置信度={nlu_res.confidence:.2f}), "
             f"情绪={nlu_res.sentiment}{rewrite_note} ({duration}ms)",
         ],
     }
@@ -177,19 +181,7 @@ async def qdrant_retrieve_node(state: AgentState) -> Dict[str, Any]:
     top_score = hits[0]["score"] if hits else 0.0
     top_title = hits[0]["doc"].get("title", "无直接匹配") if hits else "无"
     top_channel = hits[0].get("matchSource", "") if hits else ""
-    sparse_floor = max(0.35, settings.SIMILARITY_THRESHOLD - 0.12)
-
-    formatted_hits: List[Hit] = [
-        {
-            "id": str(h.get("id") or h["doc"].get("id", f"hit_{i}")),
-            "title": h["doc"].get("title", ""),
-            "score": round(float(h.get("score", 0.0)), 4),
-            "snippet": h["doc"].get("content", ""),
-        }
-        for i, h in enumerate(hits)
-        if h.get("score", 0.0) >= settings.SIMILARITY_THRESHOLD
-        or (h.get("sparseRank") == 1 and h.get("score", 0.0) >= sparse_floor)
-    ]
+    formatted_hits: List[Hit] = qdrant_store.format_filtered_hits(hits)
 
     duration = int((time.time() - t0) * 1000)
     channel_tag = f" [{top_channel}]" if top_channel else ""
@@ -252,20 +244,58 @@ def human_escalation_node(state: AgentState) -> Dict[str, Any]:
     }
 
 
+@trace_node("bounded_agent", "有界并发 Tool-Calling 规划与多步取证")
+async def bounded_agent_node(state: AgentState) -> Dict[str, Any]:
+    """7. 慢路径节点：并发执行只读工具 (query_order/search_knowledge/check_after_sales_eligibility)，写操作移交 interrupt()"""
+    t0 = time.time()
+    session_id = state.get("session_id")
+    session_data = storage_service.get_session(session_id) if session_id else None
+    raw_message = state.get("user_message", "")
+    rewritten_query = state.get("rewritten_query") or raw_message
+
+    agent_out = await run_bounded_tool_agent(
+        user_message=raw_message,
+        rewritten_query=rewritten_query,
+        user_profile=state.get("user_profile"),
+        memory_summary=(session_data or {}).get("summaryMemory", ""),
+        recent_messages=(session_data or {}).get("messages", []),
+        initial_intent=state.get("intent", "常规售后咨询"),
+    )
+    duration = int((time.time() - t0) * 1000)
+    traces = list(agent_out.get("trace") or [])
+    traces.append(
+        f"bounded_agent: 完成 (order={agent_out.get('order_id') or '无'}, "
+        f"hits={len(agent_out.get('hits') or [])}, {duration}ms)"
+    )
+    agent_out["trace"] = traces
+    return agent_out
+
+
 # ================= 智能条件路由 =================
 
 
 def router_after_analysis(state: AgentState) -> str:
-    """意图分析后的路由：二次确认动作或涉订单意图先查订单，纯转人工直接升级，其余直接走向量检索"""
+    """意图分析后的快慢双路径路由：回调/转人工优先，复合跨域进 bounded_agent，其余走高速确定性 DAG"""
     confirm_action = state.get("confirm_action")
     intent = state.get("intent", "")
     if confirm_action in ("confirm", "cancel"):
         return "order_query"
     if intent == "handoff":
         return "human_escalation"
+    if state.get("needs_tool_agent"):
+        return "bounded_agent"
     if intent_service.requires_order_query(intent):
         return "order_query"
     return "qdrant_retrieve"
+
+
+def router_after_bounded_agent(state: AgentState) -> str:
+    """慢路径出口路由：触发退款门控进 order_refund (interrupt)，失败升级进 human_escalation，否则直接结束"""
+    if state.get("intent") == "退款申请与审批" and state.get("order_id") and not state.get("reply"):
+        return "order_refund"
+    if state.get("handoff"):
+        return "human_escalation"
+    return "end"
 
 
 def router_after_order_query(state: AgentState) -> str:

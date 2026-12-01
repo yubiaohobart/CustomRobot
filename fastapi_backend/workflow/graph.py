@@ -20,7 +20,9 @@ from .nodes import (
     qdrant_retrieve_node,
     deepseek_generate_node,
     human_escalation_node,
+    bounded_agent_node,
     router_after_analysis,
+    router_after_bounded_agent,
     router_after_order_query,
     router_after_retrieval
 )
@@ -35,18 +37,31 @@ builder.add_node("order_refund", order_refund_node)
 builder.add_node("qdrant_retrieve", qdrant_retrieve_node)
 builder.add_node("deepseek_generate", deepseek_generate_node)
 builder.add_node("human_escalation", human_escalation_node)
+builder.add_node("bounded_agent", bounded_agent_node)
 
 # 定义状态流转
 builder.add_edge(START, "analyze_query")
 
-# 节点 1 后的条件分支 (意图分析 -> 人工转接 / 订单查询 / 知识检索)
+# 节点 1 后的快慢双路径条件分支 (人工转接 / 有界Tool-Calling慢路径 / 订单查询快路径 / 知识检索快路径)
 builder.add_conditional_edges(
     "analyze_query",
     router_after_analysis,
     {
         "human_escalation": "human_escalation",
+        "bounded_agent": "bounded_agent",
         "order_query": "order_query",
         "qdrant_retrieve": "qdrant_retrieve"
+    }
+)
+
+# 慢路径出口路由：若触发写操作退款门控则移交 order_refund (interrupt)，降级转人工或直接结束
+builder.add_conditional_edges(
+    "bounded_agent",
+    router_after_bounded_agent,
+    {
+        "order_refund": "order_refund",
+        "human_escalation": "human_escalation",
+        "end": END,
     }
 )
 
