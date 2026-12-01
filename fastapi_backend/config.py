@@ -70,6 +70,13 @@ class Settings(BaseModel):
     AUTO_REFUND_LIMIT_YUAN: float = float(os.getenv("AUTO_REFUND_LIMIT_YUAN", "3.00"))  # 退款自动秒退与人工审核分界阈值(元)
     LLM_TIMEOUT_SECONDS: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "45.0"))
 
+    # L1 语义路由与熔断阈值配置
+    L1_HIGH_CONFIDENCE_THRESHOLD: float = float(os.getenv("L1_HIGH_CONFIDENCE_THRESHOLD", "0.72"))
+    L1_MARGIN_THRESHOLD: float = float(os.getenv("L1_MARGIN_THRESHOLD", "0.05"))
+    L1_FALLBACK_THRESHOLD: float = float(os.getenv("L1_FALLBACK_THRESHOLD", "0.62"))
+    L1_RETRY_COOLDOWN_SEC: float = float(os.getenv("L1_RETRY_COOLDOWN_SEC", "60.0"))
+    L1_FAILURE_THRESHOLD: int = int(os.getenv("L1_FAILURE_THRESHOLD", "3"))
+
     # Redis 分布式会话锁配置 (Redis 7.2.3)
     REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     SESSION_LOCK_TIMEOUT_SECONDS: float = float(os.getenv("SESSION_LOCK_TIMEOUT_SECONDS", "5.0"))

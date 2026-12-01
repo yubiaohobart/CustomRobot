@@ -5,7 +5,7 @@ Qdrant 向量数据库驱动与知识库检索服务 (Qdrant Vector Store Servic
 """
 
 import threading
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import (
     Distance,
@@ -15,6 +15,7 @@ from qdrant_client.http.models import (
     PointIdsList,
     PointStruct,
     Prefetch,
+    QueryRequest,
     SparseVector,
     SparseVectorParams,
     VectorParams,
@@ -214,62 +215,75 @@ class QdrantKnowledgeStore:
         query: str,
         k: int = settings.TOP_K_RETRIEVAL,
         score_threshold: float = 0.0,
+        query_vector: Optional[List[float]] = None,
     ) -> List[Dict[str, Any]]:
-        """基于 Dense + Sparse(IDF) 的 Hybrid RRF 混合检索"""
+        """基于 Dense + Sparse(IDF) 的 Hybrid RRF 混合检索（单次 Batch RTT，支持复用预计算 query 向量）"""
         self._ensure_ready()
-        dense_vec = bge_m3_engine.embed_query(query)
+        dense_vec = (
+            query_vector
+            if isinstance(query_vector, list) and len(query_vector) == self.dim
+            else bge_m3_engine.embed_query(query)
+        )
         sp_idx, sp_val = build_sparse_vector(query)
 
         recall_limit = max(k * 3, settings.HYBRID_PREFETCH_LIMIT)
         prefetch = [Prefetch(query=dense_vec, using="dense", limit=recall_limit)]
-        if sp_idx:
+        sparse_query = SparseVector(indices=sp_idx, values=sp_val) if sp_idx else None
+        if sparse_query is not None:
             prefetch.append(
                 Prefetch(
-                    query=SparseVector(indices=sp_idx, values=sp_val),
+                    query=sparse_query,
                     using="sparse",
                     limit=recall_limit,
                 )
             )
 
-        res = self.client.query_points(
+        batch_requests = [
+            QueryRequest(
+                prefetch=prefetch,
+                query=FusionQuery(fusion=Fusion.RRF),
+                limit=k,
+                with_payload=True,
+                with_vector=["dense"],
+            ),
+            QueryRequest(
+                query=dense_vec,
+                using="dense",
+                limit=recall_limit,
+                with_payload=False,
+                with_vector=False,
+            ),
+        ]
+        if sparse_query is not None:
+            batch_requests.append(
+                QueryRequest(
+                    query=sparse_query,
+                    using="sparse",
+                    limit=recall_limit,
+                    with_payload=False,
+                    with_vector=False,
+                )
+            )
+
+        responses = self.client.query_batch_points(
             collection_name=self.collection_name,
-            prefetch=prefetch,
-            query=FusionQuery(fusion=Fusion.RRF),
-            limit=k,
-            with_payload=True,
-            with_vectors=["dense"],
+            requests=batch_requests,
         )
-        hits = res.points
+        hits = responses[0].points
         if not hits:
             return []
 
-        dense_only = self.client.query_points(
-            collection_name=self.collection_name,
-            query=dense_vec,
-            using="dense",
-            limit=recall_limit,
-            with_payload=False,
-            with_vectors=False,
-        ).points
+        dense_only = responses[1].points
         dense_ranks = {
             pt.id: (idx, round(float(pt.score), 4))
             for idx, pt in enumerate(dense_only, start=1)
         }
 
-        sparse_ranks: Dict[Any, tuple[int, float]] = {}
-        if sp_idx:
-            sparse_only = self.client.query_points(
-                collection_name=self.collection_name,
-                query=SparseVector(indices=sp_idx, values=sp_val),
-                using="sparse",
-                limit=recall_limit,
-                with_payload=False,
-                with_vectors=False,
-            ).points
-            sparse_ranks = {
-                pt.id: (idx, round(float(pt.score), 4))
-                for idx, pt in enumerate(sparse_only, start=1)
-            }
+        sparse_only = responses[2].points if sparse_query is not None else []
+        sparse_ranks = {
+            pt.id: (idx, round(float(pt.score), 4))
+            for idx, pt in enumerate(sparse_only, start=1)
+        }
 
         results = []
         for hit in hits:

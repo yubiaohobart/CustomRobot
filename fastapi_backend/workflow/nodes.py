@@ -64,6 +64,7 @@ async def analyze_query_node(state: AgentState) -> Dict[str, Any]:
         "intent": nlu_res.intent,
         "sentiment": nlu_res.sentiment,
         "rewritten_query": nlu_res.rewritten_query,
+        "query_embedding": nlu_res.query_vector,
         "order_id": None,
         "refund": None,
         "reply": None,
@@ -162,10 +163,17 @@ def order_refund_node(state: AgentState) -> Dict[str, Any]:
 
 @trace_node("qdrant_retrieve", "BGE-M3 向量编码与 Qdrant FAQ 检索")
 async def qdrant_retrieve_node(state: AgentState) -> Dict[str, Any]:
-    """4. 基于 BGE-M3 向量嵌入检索 FAQ 条款（优先消费上下文改写 query，保留完整切片）"""
+    """4. 基于 BGE-M3 向量嵌入检索 FAQ 条款（优先消费上下文改写 query，复用未改写句向量）"""
     t0 = time.time()
-    query = state.get("rewritten_query") or state.get("user_message", "")
-    hits = await asyncio.to_thread(qdrant_store.similarity_search, query, k=settings.TOP_K_RETRIEVAL)
+    raw_msg = (state.get("user_message") or "").strip()
+    query = state.get("rewritten_query") or raw_msg
+    reusable_vec = state.get("query_embedding") if query == raw_msg else None
+    hits = await asyncio.to_thread(
+        qdrant_store.similarity_search,
+        query,
+        k=settings.TOP_K_RETRIEVAL,
+        query_vector=reusable_vec,
+    )
     top_score = hits[0]["score"] if hits else 0.0
     top_title = hits[0]["doc"].get("title", "无直接匹配") if hits else "无"
     top_channel = hits[0].get("matchSource", "") if hits else ""

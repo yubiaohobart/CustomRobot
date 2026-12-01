@@ -1,9 +1,9 @@
 """
 意图识别、情绪分析、语义路由与人工升级策略服务 (Cascade NLU & Escalation Service)
 采用工业界经典三级漏斗架构：
-- L0: 确定性硬规则与安全护栏（confirm_action 回调、红线转人工、寒暄拦截、否定/多意图/指代检测）
-- L1: 基于 BGE-M3 向量的 Semantic Router（低延迟语义匹配 + Margin 置信度评估）
-- L2: 灰区/歧义/多轮指代走 DeepSeek 结构化分类 + Query 改写，异常或离线时自动回退规则兜底
+- L0: 确定性硬规则与安全护栏（confirm_action 回调、红线转人工、纯寒暄整句拦截、否定/复合/指代解耦检测）
+- L1: 基于 BGE-M3 向量的 Semantic Router（低延迟语义匹配 + Margin 置信度评估 + Embedding 向量下游复用）
+- L2: 灰区/歧义/多轮指代走 DeepSeek 结构化分类 + Query 改写，异常或离线时自动回退规则/向量兜底
 """
 
 import asyncio
@@ -47,18 +47,28 @@ _REFUND_APPLY_KEYWORDS = (
     "提交退款", "申请退货", "我要退货", "退款", "退货", "退钱", "要退", "退掉",
 )
 
-# 否定/转折/多意图歧义信号：命中时强制交由 L1/L2 深度语义判定，避免关键词误杀
+# 否定/转折/多意图歧义信号：命中时交由 L2 深度语义判定与改写，避免 L1 单锚点误判
 _NEGATION_OR_COMPLEX_RE = re.compile(
     r"(不是要退|不想退|不要退|不退款|不退货|并非退|只是问|顺便|另外|顺带|但是|不过|虽然)"
 )
 
-# 规范化订单号正则（替代硬编码示例单号）
+# 转人工专属否定信号（与复合句转折词解耦，防止“等太久了但是我要找人工”被误屏蔽）
+_HANDOFF_DIRECT_NEGATION_RE = re.compile(r"(不用人工|不需要人工|无需人工|别转人工|不要转人工|不用转人工)")
+_COMPLAINT_NEGATION_RE = re.compile(r"(不是要投诉|不是投诉|并非投诉)")
+
+# 上下文指代/省略信号：存在历史对话且命中指代词时放行 L2 做 Query Rewrite
+_COREFERENCE_RE = re.compile(
+    r"(刚才|前面|上面|之前|这单|那单|这个|那个|这件|那件|退掉吧|算了|它们|它能|它怎么|把它|退它)"
+)
+
+# 规范化订单号正则
 _ORDER_ID_PATTERN = re.compile(r"\bORD[-_]?\d{4}[-_]?\d{4,6}\b|\bORD[-_]?\d{5,6}\b", re.IGNORECASE)
 
-# 强转人工客服关键词（L0 红线直通）
-_HANDOFF_PURE_KEYWORDS = (
-    "转人工", "找人工", "人工客服", "投诉", "消协", "12315", "找领导", "不要机器人", "马上帮我转接人工",
+# 强转人工客服关键词（拆分为直连转人工与投诉红线，支持各自独立的否定词保护）
+_HANDOFF_DIRECT_KEYWORDS = (
+    "转人工", "找人工", "人工客服", "找领导", "不要机器人", "马上帮我转接人工",
 )
+_HANDOFF_COMPLAINT_KEYWORDS = ("投诉", "消协", "12315")
 
 # 按业务优先级排序的兜底规则表
 _INTENT_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -79,7 +89,11 @@ ORDER_QUERY_INTENTS = frozenset({
     "7天无理由退货政策",
 })
 
-_CHITCHAT_KEYWORDS = ("你好", "您好", "在吗", "在不在", "谢谢", "感谢", "再见", "拜拜", "好的", "明白了", "收到", "嗯")
+# 纯寒暄整句匹配（剥离常见中英文标点后整句匹配，防止“你好，我要退款”等短句误拦截）
+_CHITCHAT_PUNCT_RE = re.compile(r"[\s!！?？.,，。~～、·…]+")
+_PURE_CHITCHAT_RE = re.compile(
+    r"^(?:你好|您好|在吗|在不在|谢谢|感谢|谢谢你|谢谢您|多谢|再见|拜拜|好的|明白了|收到|嗯+)+$"
+)
 
 # L1 语义路由标准锚点库（覆盖各类高频与长尾口语表达）
 _SEMANTIC_INTENT_ANCHORS: Dict[str, Tuple[str, ...]] = {
@@ -119,10 +133,6 @@ _SEMANTIC_INTENT_ANCHORS: Dict[str, Tuple[str, ...]] = {
     ),
 }
 
-_L1_HIGH_CONFIDENCE_THRESHOLD = 0.72
-_L1_MARGIN_THRESHOLD = 0.05
-_L1_RETRY_COOLDOWN_SEC = 60.0
-
 
 @dataclass(slots=True)
 class IntentAnalysisResult:
@@ -132,6 +142,7 @@ class IntentAnalysisResult:
     route_source: str
     rewritten_query: str
     top_candidates: List[Tuple[str, float]] = field(default_factory=list)
+    query_vector: Optional[List[float]] = field(default=None, repr=False)
 
 
 class IntentService:
@@ -141,10 +152,17 @@ class IntentService:
         self._anchor_lock = threading.RLock()
         self._anchor_vectors: Optional[List[Tuple[str, List[float]]]] = None
         self._l1_cooldown_until: float = 0.0
+        self._l1_consecutive_failures: int = 0
+
+    @staticmethod
+    def _is_policy_refund_conflict(intent: str, msg_lower: str) -> bool:
+        """若判定为直接退款但命中政策/时效保护词，则需保护避免误弹退款卡片"""
+        return intent == "退款申请与审批" and any(k in msg_lower for k in _POLICY_GUARD_KEYWORDS)
 
     def detect_sentiment(self, msg: str, explicit_handoff: bool) -> str:
         msg_lower = msg.lower()
-        if any(k in msg_lower for k in ("骗子", "投诉", "消协", "12315", "火大", "气死", "态度差", "打死")):
+        has_complaint = any(k in msg_lower for k in _HANDOFF_COMPLAINT_KEYWORDS) and not _COMPLAINT_NEGATION_RE.search(msg_lower)
+        if has_complaint or any(k in msg_lower for k in ("骗子", "火大", "气死", "态度差", "打死")):
             return "angry"
         if explicit_handoff or any(k in msg_lower for k in ("差评", "太慢", "生气", "催", "急", "不要机器人")):
             return "frustrated"
@@ -152,10 +170,13 @@ class IntentService:
             return "calm"
         return "neutral"
 
-    def _is_explicit_handoff(self, msg_lower: str, has_negation: bool) -> bool:
-        if any(k in msg_lower for k in _HANDOFF_PURE_KEYWORDS):
+    def _is_explicit_handoff(self, msg_lower: str) -> bool:
+        has_direct_negation = bool(_HANDOFF_DIRECT_NEGATION_RE.search(msg_lower))
+        if any(k in msg_lower for k in _HANDOFF_DIRECT_KEYWORDS) and not has_direct_negation:
             return True
-        if ("人工" in msg_lower or "主管" in msg_lower) and not has_negation:
+        if any(k in msg_lower for k in _HANDOFF_COMPLAINT_KEYWORDS) and not _COMPLAINT_NEGATION_RE.search(msg_lower):
+            return True
+        if ("人工" in msg_lower or "主管" in msg_lower) and not has_direct_negation:
             if not any(k in msg_lower for k in ("人工审核", "无需人工", "自动")):
                 return True
         return False
@@ -166,7 +187,7 @@ class IntentService:
         has_negation = bool(_NEGATION_OR_COMPLEX_RE.search(msg))
         is_policy_q = any(k in msg for k in _POLICY_GUARD_KEYWORDS)
         is_refund_apply = (not is_policy_q) and (not has_negation) and any(k in msg for k in _REFUND_APPLY_KEYWORDS)
-        explicit_handoff = self._is_explicit_handoff(msg, has_negation)
+        explicit_handoff = self._is_explicit_handoff(msg)
         sentiment = self.detect_sentiment(msg, explicit_handoff)
 
         if explicit_handoff:
@@ -195,32 +216,47 @@ class IntentService:
             if time.time() < self._l1_cooldown_until:
                 return None
 
-            anchor_pairs: List[Tuple[str, str]] = []
-            for intent_name, examples in _SEMANTIC_INTENT_ANCHORS.items():
-                for example in examples:
-                    anchor_pairs.append((intent_name, example))
+            anchor_pairs: List[Tuple[str, str]] = [
+                (intent_name, example)
+                for intent_name, examples in _SEMANTIC_INTENT_ANCHORS.items()
+                for example in examples
+            ]
             try:
                 vecs = bge_m3_engine.embed_documents([text for _, text in anchor_pairs])
                 self._anchor_vectors = [
                     (intent_name, vec) for (intent_name, _), vec in zip(anchor_pairs, vecs)
                 ]
+                self._l1_consecutive_failures = 0
+                self._l1_cooldown_until = 0.0
                 return self._anchor_vectors
             except Exception as exc:
-                self._l1_cooldown_until = time.time() + _L1_RETRY_COOLDOWN_SEC
+                self._l1_cooldown_until = time.time() + settings.L1_RETRY_COOLDOWN_SEC
                 cprint.warning(f"[Intent L1] BGE-M3 语义路由锚点初始化跳过，已熔断降级: {exc}")
                 return None
 
-    def _semantic_score_sync(self, query_text: str) -> List[Tuple[str, float]]:
-        """同步计算输入文本与所有意图锚点的余弦相似度（向量已 L2 归一化，点积即余弦）"""
+    def warm_up(self) -> bool:
+        """预热 L1 语义路由锚点向量，避免首个用户请求出现冷启动毛刺"""
+        return self._ensure_anchor_vectors() is not None
+
+    def _semantic_score_sync(self, query_text: str) -> Tuple[List[Tuple[str, float]], Optional[List[float]]]:
+        """同步计算输入文本与所有意图锚点的余弦相似度（向量已 L2 归一化，点积即余弦），返回 (候选排序, query向量)"""
         anchors = self._ensure_anchor_vectors()
         if not anchors:
-            return []
+            return [], None
         try:
             q_vec = bge_m3_engine.embed_query(query_text)
+            self._l1_consecutive_failures = 0
+            self._l1_cooldown_until = 0.0
         except Exception as exc:
-            self._l1_cooldown_until = time.time() + _L1_RETRY_COOLDOWN_SEC
-            cprint.warning(f"[Intent L1] 查询向量化失败，降级后续分支: {exc}")
-            return []
+            self._l1_consecutive_failures += 1
+            if self._l1_consecutive_failures >= settings.L1_FAILURE_THRESHOLD:
+                self._l1_cooldown_until = time.time() + settings.L1_RETRY_COOLDOWN_SEC
+                cprint.warning(
+                    f"[Intent L1] 连续失败 {self._l1_consecutive_failures} 次，熔断 {settings.L1_RETRY_COOLDOWN_SEC:.0f}s: {exc}"
+                )
+            else:
+                cprint.warning(f"[Intent L1] 查询向量化失败 ({self._l1_consecutive_failures}/{settings.L1_FAILURE_THRESHOLD})，降级后续分支: {exc}")
+            return [], None
 
         best_per_intent: Dict[str, float] = {}
         for intent_name, a_vec in anchors:
@@ -230,49 +266,63 @@ class IntentService:
                 best_per_intent[intent_name] = sim
 
         ranked = sorted(best_per_intent.items(), key=lambda x: x[1], reverse=True)
-        return [(k, round(v, 4)) for k, v in ranked]
+        return [(k, round(v, 4)) for k, v in ranked], q_vec
 
     @staticmethod
-    def _build_l1_query_text(user_message: str, recent_messages: Optional[List[Dict[str, Any]]]) -> str:
-        """若用户发的是超短省略句且存在历史对话，拼接上一轮语境以提升 L1 召回稳定性"""
-        text = user_message.strip()
-        if len(text) <= 14 and recent_messages:
-            for item in reversed(recent_messages):
-                if isinstance(item, dict) and item.get("role") in ("user", "assistant", "human_agent"):
-                    prev_text = str(item.get("content") or "").strip()
-                    if prev_text and prev_text != text:
-                        return f"{prev_text[:60]} -> {text}"
-        return text
+    def _extract_prior_messages(
+        raw_msg: str,
+        recent_messages: Optional[List[Dict[str, Any]]],
+    ) -> List[Dict[str, str]]:
+        """剥离已先期落盘的本轮用户消息，提取真实历史对话轮次"""
+        if not recent_messages:
+            return []
 
-    async def analyze_query(
+        turns: List[Dict[str, str]] = []
+        for item in recent_messages:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            content = str(item.get("content") or "").strip()
+            if content and role in ("user", "assistant", "human_agent"):
+                turns.append({"role": role, "content": content})
+
+        if turns and turns[-1]["role"] == "user" and turns[-1]["content"] == raw_msg:
+            turns.pop()
+        return turns
+
+    @staticmethod
+    def _build_l1_query_text(
+        raw_msg: str,
+        prior_messages: List[Dict[str, str]],
+        is_elliptical_followup: bool,
+    ) -> str:
+        """仅在确认是上下文省略/指代追问时拼接上一轮语境，避免污染独立短问句的语义相似度"""
+        if is_elliptical_followup and prior_messages:
+            prev_text = prior_messages[-1]["content"]
+            if prev_text and prev_text != raw_msg:
+                return f"{prev_text[:60]} -> {raw_msg}"
+        return raw_msg
+
+    def _match_l0_guard(
         self,
-        user_message: str,
+        raw_msg: str,
+        msg_lower: str,
         *,
-        confirm_action: Optional[str] = None,
-        recent_messages: Optional[List[Dict[str, Any]]] = None,
-        memory_summary: str = "",
-        user_profile: Optional[Dict[str, Any]] = None,
-    ) -> IntentAnalysisResult:
-        """
-        三级漏斗异步 NLU 分析入口（供 LangGraph analyze_query_node 调用）：
-        L0 确定性护栏 -> L1 BGE-M3 语义路由 -> L2 DeepSeek 灰区结构化分类与上下文改写 -> 规则兜底
-        """
-        raw_msg = (user_message or "").strip()
-        msg_lower = raw_msg.lower()
-        has_complex_signal = bool(_NEGATION_OR_COMPLEX_RE.search(msg_lower))
-
-        # --- L0: 确定性硬规则与安全护栏 ---
+        confirm_action: Optional[str],
+        has_complex_signal: bool,
+        sentiment: str,
+        explicit_handoff: bool,
+    ) -> Optional[IntentAnalysisResult]:
+        """L0 确定性硬规则与安全护栏（回调确认、转人工红线、纯寒暄拦截）"""
         if confirm_action in ("confirm", "cancel"):
             return IntentAnalysisResult(
                 intent="退款申请与审批",
-                sentiment="neutral",
+                sentiment=sentiment if raw_msg and sentiment in ("frustrated", "angry") else "neutral",
                 confidence=1.0,
                 route_source="L0_CONFIRM",
                 rewritten_query=raw_msg,
             )
 
-        explicit_handoff = self._is_explicit_handoff(msg_lower, has_complex_signal)
-        sentiment = self.detect_sentiment(msg_lower, explicit_handoff)
         if explicit_handoff:
             return IntentAnalysisResult(
                 intent="handoff",
@@ -291,37 +341,76 @@ class IntentService:
                 rewritten_query=raw_msg,
             )
 
-        # --- L1: BGE-M3 语义向量路由 ---
-        l1_input = self._build_l1_query_text(raw_msg, recent_messages)
-        ranked_candidates = await asyncio.to_thread(self._semantic_score_sync, l1_input) if raw_msg else []
-        top_intent, top_score = ranked_candidates[0] if ranked_candidates else ("常规售后咨询", 0.0)
-        second_score = ranked_candidates[1][1] if len(ranked_candidates) > 1 else 0.0
-        margin = top_score - second_score
+        return None
 
-        # 短句省略/存在历史上下文/否定或复合多意图时，不直接信任 L1，放行给 L2 做语境改写
-        is_elliptical_followup = len(raw_msg) <= 10 and bool(recent_messages)
-        l1_confident = (
-            bool(ranked_candidates)
-            and top_score >= _L1_HIGH_CONFIDENCE_THRESHOLD
-            and margin >= _L1_MARGIN_THRESHOLD
-            and not has_complex_signal
-            and not is_elliptical_followup
+    async def analyze_query(
+        self,
+        user_message: str,
+        *,
+        confirm_action: Optional[str] = None,
+        recent_messages: Optional[List[Dict[str, Any]]] = None,
+        memory_summary: str = "",
+        user_profile: Optional[Dict[str, Any]] = None,
+    ) -> IntentAnalysisResult:
+        """
+        三级漏斗异步 NLU 分析入口（供 LangGraph analyze_query_node 调用）：
+        L0 确定性护栏 -> L1 BGE-M3 语义路由 -> L2 DeepSeek 灰区结构化分类与上下文改写 -> 规则/向量兜底
+        """
+        raw_msg = (user_message or "").strip()
+        msg_lower = raw_msg.lower()
+        has_complex_signal = bool(_NEGATION_OR_COMPLEX_RE.search(msg_lower))
+        explicit_handoff = self._is_explicit_handoff(msg_lower)
+        sentiment = self.detect_sentiment(msg_lower, explicit_handoff)
+
+        # --- L0: 确定性硬规则与安全护栏 ---
+        l0_hit = self._match_l0_guard(
+            raw_msg,
+            msg_lower,
+            confirm_action=confirm_action,
+            has_complex_signal=has_complex_signal,
+            sentiment=sentiment,
+            explicit_handoff=explicit_handoff,
         )
-        # 政策保护词二次护栏：若 L1 误将纯政策咨询（如“拆封可以退吗”）判成直接退款，退回灰区由 L2/规则校准
-        if l1_confident and top_intent == "退款申请与审批" and any(k in msg_lower for k in _POLICY_GUARD_KEYWORDS):
-            l1_confident = False
+        if l0_hit is not None:
+            return l0_hit
 
-        if l1_confident:
-            return IntentAnalysisResult(
-                intent=top_intent,
-                sentiment=sentiment,
-                confidence=top_score,
-                route_source="L1_SEMANTIC",
-                rewritten_query=raw_msg,
-                top_candidates=ranked_candidates[:3],
+        # 剥离已写入的当前消息后再评估真实多轮历史与指代省略
+        prior_messages = self._extract_prior_messages(raw_msg, recent_messages)
+        has_prior_history = bool(prior_messages)
+        has_coreference = has_prior_history and bool(_COREFERENCE_RE.search(msg_lower))
+        is_elliptical_followup = has_prior_history and (has_coreference or len(raw_msg) <= 5)
+
+        # 注定进入 L2 改写/判定时跳过前置 L1 请求，减少冗余 Ollama 耗时；仅在 L2 失败需要兜底时按需计算
+        ranked_candidates: List[Tuple[str, float]] = []
+        q_vec: Optional[List[float]] = None
+        l1_computed = False
+        l1_input = self._build_l1_query_text(raw_msg, prior_messages, is_elliptical_followup)
+
+        if raw_msg and not has_complex_signal and not is_elliptical_followup:
+            ranked_candidates, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
+            l1_computed = True
+            top_intent, top_score = ranked_candidates[0] if ranked_candidates else ("常规售后咨询", 0.0)
+            second_score = ranked_candidates[1][1] if len(ranked_candidates) > 1 else 0.0
+            margin = top_score - second_score
+
+            l1_confident = (
+                bool(ranked_candidates)
+                and top_score >= settings.L1_HIGH_CONFIDENCE_THRESHOLD
+                and margin >= settings.L1_MARGIN_THRESHOLD
+                and not self._is_policy_refund_conflict(top_intent, msg_lower)
             )
+            if l1_confident:
+                return IntentAnalysisResult(
+                    intent=top_intent,
+                    sentiment=sentiment,
+                    confidence=top_score,
+                    route_source="L1_SEMANTIC",
+                    rewritten_query=raw_msg,
+                    top_candidates=ranked_candidates[:3],
+                    query_vector=q_vec if l1_input == raw_msg else None,
+                )
 
-        # --- L2: 灰区 / 歧义 / 上下文指代 -> DeepSeek 结构化分类 + Query 改写 ---
+        # --- L2: 灰区 / 歧义 / 复合句 / 上下文指代 -> DeepSeek 结构化分类 + Query 改写 ---
         l2_res = await deepseek_client.classify_intent_structured(
             raw_msg,
             valid_intents=list(VALID_INTENTS),
@@ -331,17 +420,21 @@ class IntentService:
             user_profile=user_profile,
         )
         if l2_res is not None:
+            rewritten = l2_res["rewritten_query"]
+            reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg and rewritten == raw_msg) else None
             return IntentAnalysisResult(
                 intent=l2_res["intent"],
                 sentiment=l2_res["sentiment"],
                 confidence=l2_res["confidence"],
                 route_source="L2_LLM",
-                rewritten_query=l2_res["rewritten_query"],
+                rewritten_query=rewritten,
                 top_candidates=ranked_candidates[:3],
+                query_vector=reusable_vec,
             )
 
-        # --- 离线/无 Key 兜底：若 L1 有一定把握且未命中政策冲突则采用 L1，否则回退规则 ---
+        # --- 离线/无 Key 兜底：优先命中确定性业务规则，其次按需回退 L1 向量阈值 ---
         rule_intent, rule_sentiment = self._fallback_rule_classify(raw_msg)
+        reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg) else None
         if rule_intent != "常规售后咨询":
             return IntentAnalysisResult(
                 intent=rule_intent,
@@ -350,9 +443,18 @@ class IntentService:
                 route_source="L0_RULE_FALLBACK",
                 rewritten_query=raw_msg,
                 top_candidates=ranked_candidates[:3],
+                query_vector=reusable_vec,
             )
-        if ranked_candidates and top_score >= 0.62 and not (
-            top_intent == "退款申请与审批" and any(k in msg_lower for k in _POLICY_GUARD_KEYWORDS)
+
+        if not l1_computed and raw_msg:
+            ranked_candidates, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
+            reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg) else None
+
+        top_intent, top_score = ranked_candidates[0] if ranked_candidates else ("常规售后咨询", 0.0)
+        if (
+            ranked_candidates
+            and top_score >= settings.L1_FALLBACK_THRESHOLD
+            and not self._is_policy_refund_conflict(top_intent, msg_lower)
         ):
             return IntentAnalysisResult(
                 intent=top_intent,
@@ -361,7 +463,9 @@ class IntentService:
                 route_source="L1_FALLBACK",
                 rewritten_query=raw_msg,
                 top_candidates=ranked_candidates[:3],
+                query_vector=reusable_vec,
             )
+
         return IntentAnalysisResult(
             intent=rule_intent,
             sentiment=rule_sentiment,
@@ -369,6 +473,7 @@ class IntentService:
             route_source="L0_RULE_FALLBACK",
             rewritten_query=raw_msg,
             top_candidates=ranked_candidates[:3],
+            query_vector=reusable_vec,
         )
 
     def classify_query(self, user_message: str) -> Tuple[str, str]:
@@ -379,9 +484,9 @@ class IntentService:
         return intent in ORDER_QUERY_INTENTS
 
     def is_chitchat(self, user_message: str) -> bool:
-        """判断是否为纯礼貌问候/寒暄短句，避免知识库无命中时把打招呼误转人工"""
-        text = user_message.strip().lower()
-        return len(text) <= 12 and any(k in text for k in _CHITCHAT_KEYWORDS)
+        """判断是否为纯礼貌问候/寒暄短句（整句匹配，防止“你好，我要退款”误拦截）"""
+        cleaned = _CHITCHAT_PUNCT_RE.sub("", (user_message or "").strip().lower())
+        return bool(cleaned) and len(cleaned) <= 12 and bool(_PURE_CHITCHAT_RE.match(cleaned))
 
     def build_escalation_info(
         self,

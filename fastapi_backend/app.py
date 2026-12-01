@@ -25,6 +25,7 @@ from core.llm import deepseek_client
 from core.session_lock import close_session_lock_redis
 from core.database import dispose_engine
 from core.logger import log, cprint, LogColor
+from services.intent_service import intent_service
 from services.storage_service import storage_service
 from services.websocket_manager import ws_manager
 from workflow.graph import init_postgres_checkpointer, close_postgres_checkpointer
@@ -71,9 +72,11 @@ async def lifespan(app: FastAPI):
     # 初始化 PostgreSQL 业务表结构与初始种子数据
     storage_service.init_database()
 
-    # 确保 Qdrant 集合就绪并执行内容哈希增量同步
+    # 确保 Qdrant 集合就绪并执行内容哈希增量同步，同步预热 L1 语义路由锚点向量
     await asyncio.to_thread(qdrant_store.init_collection_with_faq)
     cprint.success("Qdrant 向量知识库初始化完成，FAQ 语义切片已同步！")
+    if await asyncio.to_thread(intent_service.warm_up):
+        cprint.success("Intent L1 BGE-M3 语义路由锚点已预热！")
 
     # 初始化 LangGraph PostgreSQL Checkpointer（自动建表并绑定连接池）
     await init_postgres_checkpointer()
