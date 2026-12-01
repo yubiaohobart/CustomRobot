@@ -6,7 +6,7 @@ DeepSeek 大语言模型异步客户端 (基于官方 openai AsyncOpenAI SDK)
 from dataclasses import dataclass
 import json
 import time
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from openai import APIStatusError, AsyncOpenAI
 
 from config import settings
@@ -322,40 +322,6 @@ class DeepSeekLLMClient:
             reasoning_content=reasoning,
         )
 
-    async def chat_json(
-        self,
-        messages: List[Dict[str, str]],
-        *,
-        model: Optional[str] = None,
-        temperature: float = 0.0,
-        max_tokens: int = 256,
-        timeout: Optional[float] = None,
-        validator: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """结构化 JSON 输出调用：自动开启 json_object 并剥离代码块围栏"""
-        res = await self.chat(
-            messages,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-            timeout=timeout,
-        )
-        if not res.ok:
-            return None
-
-        text = res.content.strip()
-        if text.startswith("```"):
-            text = text.strip("`").removeprefix("json").strip()
-
-        try:
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict):
-                return None
-            return validator(parsed) if validator else parsed
-        except Exception as exc:
-            cprint.warning(f"DeepSeek 结构化 JSON 解析失败: {type(exc).__name__}: {exc}")
-            return None
 
     async def generate_completion(
         self,
@@ -425,31 +391,43 @@ class DeepSeekLLMClient:
             f"当前客户消息：{user_message}"
         )
 
-        def _validate(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            intent = parsed.get("intent")
-            if intent not in valid_intents:
-                return None
-            sentiment = parsed.get("sentiment") if parsed.get("sentiment") in valid_sentiments else "neutral"
-            rewritten = str(parsed.get("rewritten_query") or "").strip() or user_message
-            conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.85))))
-            needs_tool_agent = bool(parsed.get("needs_tool_agent", False)) and intent not in ("handoff", "常规售后咨询")
-            return {
-                "intent": intent,
-                "sentiment": sentiment,
-                "rewritten_query": rewritten,
-                "needs_tool_agent": needs_tool_agent,
-                "confidence": conf,
-            }
-
         default_timeout = self._timeout if self._timeout is not None else settings.LLM_TIMEOUT_SECONDS
-        return await self.chat_json(
+        resp, target_model, latency_ms, err_code, _ = await self._raw_completion(
             [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
             model=model,
             temperature=0.0,
             max_tokens=220,
+            response_format={"type": "json_object"},
             timeout=min(default_timeout, 12.0),
-            validator=_validate,
         )
+        if err_code is not None:
+            return None
+
+        raw_text = ((resp.choices[0].message.content if resp and resp.choices else "") or "").strip()
+        if not raw_text:
+            return None
+        if raw_text.startswith("```"):
+            raw_text = raw_text.strip("`").removeprefix("json").strip()
+
+        cprint.llm(target_model, len(system_prompt) + len(user_prompt), latency_ms / 1000.0, is_fallback=False)
+        try:
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict) or parsed.get("intent") not in valid_intents:
+                return None
+            conf_raw = parsed.get("confidence", 0.85)
+            conf = max(0.0, min(1.0, float(0.85 if conf_raw is None else conf_raw)))
+        except Exception as exc:
+            cprint.warning(f"DeepSeek 结构化 JSON 解析失败: {type(exc).__name__}: {exc}")
+            return None
+
+        intent = parsed["intent"]
+        return {
+            "intent": intent,
+            "sentiment": parsed.get("sentiment") if parsed.get("sentiment") in valid_sentiments else "neutral",
+            "rewritten_query": str(parsed.get("rewritten_query") or "").strip() or user_message,
+            "needs_tool_agent": bool(parsed.get("needs_tool_agent", False)) and intent not in ("handoff", "常规售后咨询"),
+            "confidence": conf,
+        }
 
     async def chat_with_tools(
         self,
