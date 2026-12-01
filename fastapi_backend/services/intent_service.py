@@ -61,17 +61,9 @@ _COREFERENCE_RE = re.compile(
     r"(刚才|前面|上面|之前|这单|那单|这个|那个|这件|那件|退掉吧|算了|它们|它能|它怎么|把它|退它)"
 )
 
-# 慢路径多意图连接词与跨域能力域词表（Fast DAG vs Bounded Tool-Calling Slow Path）
-_MULTI_INTENT_CONNECTOR_RE = re.compile(r"(顺便|另外|顺带|同时|并且|以及|还有|除了)")
-_NEGATED_REFUND_RE = re.compile(r"(不是要退\S{0,4}|不想退\S{0,4}|不要退\S{0,4}|不退款|不退货|并非退\S{0,4})")
-_ORDER_OWNERSHIP_RE = re.compile(r"(?:我的|我买的|刚买的|买的这|这单|那单|这件|那件)")
-_ORDER_EXPLICIT_KEYWORDS = ("订单", "物流", "快递", "运单", "发货", "到哪", "签收", "包裹")
-_ORDER_ELIGIBILITY_KWS = ("过7天", "过了7天", "超过7天", "几天了", "退货期", "符合退货", "还能退", "能不能退", "还保修", "坏了", "还没到", "没收到")
-_SLOW_PATH_DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
-    "policy": ("运费", "谁出", "谁付", "包邮", "免运费", "7天", "七天", "无理由", "到账", "质检", "工作日", "特殊商品", "定制", "生鲜"),
-    "warranty": ("保修", "联保", "维修", "换新", "质保", "进水", "摔坏", "15天"),
-    "refund": ("申请退款", "我要退款", "办理退款", "退货退款", "申请退货", "退掉", "退钱"),
-}
+# L1 防误短路提示：出现订单/个人归属词且同时涉及保修/7天/退款等跨系统信号时，放行 L2 做多意图判定
+_ORDER_CUE_RE = re.compile(r"(?:\bORD[-_]?\d|订单|物流|快递|运单|发货|签收|我的|我买的|这单|那单)", re.IGNORECASE)
+_AFTER_SALES_CUE_RE = re.compile(r"(?:7天|七天|无理由|运费|保修|联保|换新|15天|申请退款|退货退款|退掉)")
 
 # 规范化订单号正则
 _ORDER_ID_PATTERN = re.compile(r"\bORD[-_]?\d{4}[-_]?\d{4,6}\b|\bORD[-_]?\d{5,6}\b", re.IGNORECASE)
@@ -172,56 +164,14 @@ class IntentService:
         """若判定为直接退款但命中政策/时效保护词，则需保护避免误弹退款卡片"""
         return intent == "退款申请与审批" and any(k in msg_lower for k in _POLICY_GUARD_KEYWORDS)
 
-    @classmethod
-    def _is_slow_path_query(cls, raw_msg: str, rewritten_query: str = "") -> bool:
-        """基于跨域能力域组合与连接词判断是否属于多意图/跨系统取证慢路径查询"""
-        msg_lower = (raw_msg or "").lower()
-        combined = f"{msg_lower} {(rewritten_query or '').lower()}"
-        has_negated_refund = bool(_NEGATED_REFUND_RE.search(msg_lower))
-        cleaned_for_refund = _NEGATED_REFUND_RE.sub("", combined) if has_negated_refund else combined
-
-        matched_domains = set()
-        # 订单域需命中明确订单号/物流关键词，或具备个人归属词搭配售后状态/资格词，避免纯商品名科普误入慢路径
-        if (
-            _ORDER_ID_PATTERN.search(cleaned_for_refund)
-            or any(k in cleaned_for_refund for k in _ORDER_EXPLICIT_KEYWORDS)
-            or (
-                bool(_ORDER_OWNERSHIP_RE.search(cleaned_for_refund))
-                and any(e in cleaned_for_refund for e in _ORDER_ELIGIBILITY_KWS)
-            )
-        ):
-            matched_domains.add("order")
-
-        for domain, kws in _SLOW_PATH_DOMAIN_KEYWORDS.items():
-            haystack = cleaned_for_refund if domain == "refund" else combined
-            if any(k in haystack for k in kws):
-                matched_domains.add(domain)
-
-        if len(matched_domains) < 2:
-            return False
-        has_connector = bool(_MULTI_INTENT_CONNECTOR_RE.search(msg_lower))
-        if has_connector or len(matched_domains) >= 3:
-            return True
-        return "order" in matched_domains and "warranty" in matched_domains
-
-    @classmethod
-    def _should_route_to_tool_agent(
-        cls,
-        raw_msg: str,
-        rewritten_query: str,
-        intent: str,
-        route_source: str,
-    ) -> bool:
-        """
-        快慢双路径分流判定：
-        - 80% 单意图/确定性请求走高速 DAG（False）
-        - 命中跨域多意图（如同时查订单/核验保修资格/查政策）且具备 LLM 能力时进入 Bounded Tool-Calling 慢路径（True）
-        """
-        if not settings.DEEPSEEK_API_KEY.strip():
-            return False
-        if intent in ("handoff", "常规售后咨询") or route_source in ("L0_CONFIRM", "L0_HANDOFF", "L0_CHITCHAT", "L1_SEMANTIC"):
-            return False
-        return cls._is_slow_path_query(raw_msg, rewritten_query)
+    @staticmethod
+    def _has_cross_domain_cue(raw_msg: str) -> bool:
+        """轻量预检：仅在配置了 LLM 且一句话同时含订单线索与政策/保修/退款线索时跳过 L1 短路"""
+        return bool(
+            settings.DEEPSEEK_API_KEY.strip()
+            and _ORDER_CUE_RE.search(raw_msg)
+            and _AFTER_SALES_CUE_RE.search(raw_msg)
+        )
 
     def detect_sentiment(self, msg: str, explicit_handoff: bool) -> str:
         msg_lower = msg.lower()
@@ -407,6 +357,93 @@ class IntentService:
 
         return None
 
+    async def _try_l1_route(
+        self,
+        l1_input: str,
+        raw_msg: str,
+        sentiment: str,
+    ) -> Tuple[Optional[IntentAnalysisResult], List[Tuple[str, float]], Optional[List[float]]]:
+        """执行 L1 BGE-M3 向量匹配：达标直接返回高置信结果，否则保留候选与句向量供后续复用"""
+        ranked, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
+        top_intent, top_score = ranked[0] if ranked else ("常规售后咨询", 0.0)
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        reusable_vec = q_vec if l1_input == raw_msg else None
+
+        confident = (
+            bool(ranked)
+            and top_score >= settings.L1_HIGH_CONFIDENCE_THRESHOLD
+            and (top_score - second_score) >= settings.L1_MARGIN_THRESHOLD
+            and not self._is_policy_refund_conflict(top_intent, raw_msg.lower())
+        )
+        if not confident:
+            return None, ranked, reusable_vec
+
+        return (
+            IntentAnalysisResult(
+                intent=top_intent,
+                sentiment=sentiment,
+                confidence=top_score,
+                route_source="L1_SEMANTIC",
+                rewritten_query=raw_msg,
+                top_candidates=ranked[:3],
+                query_vector=reusable_vec,
+            ),
+            ranked,
+            reusable_vec,
+        )
+
+    async def _fallback_analyze(
+        self,
+        raw_msg: str,
+        l1_input: str,
+        sentiment: str,
+        ranked: List[Tuple[str, float]],
+        reusable_vec: Optional[List[float]],
+        l1_computed: bool,
+    ) -> IntentAnalysisResult:
+        """L2 离线或异常时的确定性保底：规则分类优先，其次低阈值 L1 补救"""
+        rule_intent, rule_sentiment = self._fallback_rule_classify(raw_msg)
+        if rule_intent != "常规售后咨询":
+            return IntentAnalysisResult(
+                intent=rule_intent,
+                sentiment=rule_sentiment,
+                confidence=0.75,
+                route_source="L0_RULE_FALLBACK",
+                rewritten_query=raw_msg,
+                top_candidates=ranked[:3],
+                query_vector=reusable_vec,
+            )
+
+        if not l1_computed and raw_msg:
+            ranked, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
+            reusable_vec = q_vec if l1_input == raw_msg else None
+
+        top_intent, top_score = ranked[0] if ranked else ("常规售后咨询", 0.0)
+        if (
+            ranked
+            and top_score >= settings.L1_FALLBACK_THRESHOLD
+            and not self._is_policy_refund_conflict(top_intent, raw_msg.lower())
+        ):
+            return IntentAnalysisResult(
+                intent=top_intent,
+                sentiment=sentiment,
+                confidence=top_score,
+                route_source="L1_FALLBACK",
+                rewritten_query=raw_msg,
+                top_candidates=ranked[:3],
+                query_vector=reusable_vec,
+            )
+
+        return IntentAnalysisResult(
+            intent=rule_intent,
+            sentiment=rule_sentiment,
+            confidence=0.5,
+            route_source="L0_RULE_FALLBACK",
+            rewritten_query=raw_msg,
+            top_candidates=ranked[:3],
+            query_vector=reusable_vec,
+        )
+
     async def analyze_query(
         self,
         user_message: str,
@@ -416,17 +453,14 @@ class IntentService:
         memory_summary: str = "",
         user_profile: Optional[Dict[str, Any]] = None,
     ) -> IntentAnalysisResult:
-        """
-        三级漏斗异步 NLU 分析入口（供 LangGraph analyze_query_node 调用）：
-        L0 确定性护栏 -> L1 BGE-M3 语义路由 -> L2 DeepSeek 灰区结构化分类与上下文改写 -> 规则/向量兜底
-        """
+        """三级漏斗异步 NLU 主入口：L0 硬规则 -> L1 语义路由 -> L2 LLM 改写与分流 -> 离线兜底"""
         raw_msg = (user_message or "").strip()
         msg_lower = raw_msg.lower()
         has_complex_signal = bool(_NEGATION_OR_COMPLEX_RE.search(msg_lower))
         explicit_handoff = self._is_explicit_handoff(msg_lower)
         sentiment = self.detect_sentiment(msg_lower, explicit_handoff)
 
-        # --- L0: 确定性硬规则与安全护栏 ---
+        # 1. L0: 确定性硬规则与安全护栏
         l0_hit = self._match_l0_guard(
             raw_msg,
             msg_lower,
@@ -438,44 +472,22 @@ class IntentService:
         if l0_hit is not None:
             return l0_hit
 
-        # 剥离已写入的当前消息后再评估真实多轮历史与指代省略
+        # 2. L1: 仅对简单独立问句尝试向量高置信短路；含转折/指代/跨域复合线索时直接放行 L2
         prior_messages = self._extract_prior_messages(raw_msg, recent_messages)
-        has_prior_history = bool(prior_messages)
-        has_coreference = has_prior_history and bool(_COREFERENCE_RE.search(msg_lower))
-        is_elliptical_followup = has_prior_history and (has_coreference or len(raw_msg) <= 5)
+        is_elliptical = bool(prior_messages) and (bool(_COREFERENCE_RE.search(msg_lower)) or len(raw_msg) <= 5)
+        l1_input = self._build_l1_query_text(raw_msg, prior_messages, is_elliptical)
+        skip_l1 = has_complex_signal or is_elliptical or self._has_cross_domain_cue(raw_msg)
 
-        # 注定进入 L2 改写/判定时跳过前置 L1 请求，减少冗余 Ollama 耗时；仅在 L2 失败需要兜底时按需计算
-        ranked_candidates: List[Tuple[str, float]] = []
-        q_vec: Optional[List[float]] = None
+        ranked: List[Tuple[str, float]] = []
+        reusable_vec: Optional[List[float]] = None
         l1_computed = False
-        l1_input = self._build_l1_query_text(raw_msg, prior_messages, is_elliptical_followup)
-
-        is_slow_path_candidate = bool(settings.DEEPSEEK_API_KEY.strip()) and self._is_slow_path_query(raw_msg)
-        if raw_msg and not has_complex_signal and not is_elliptical_followup and not is_slow_path_candidate:
-            ranked_candidates, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
+        if raw_msg and not skip_l1:
+            l1_hit, ranked, reusable_vec = await self._try_l1_route(l1_input, raw_msg, sentiment)
             l1_computed = True
-            top_intent, top_score = ranked_candidates[0] if ranked_candidates else ("常规售后咨询", 0.0)
-            second_score = ranked_candidates[1][1] if len(ranked_candidates) > 1 else 0.0
-            margin = top_score - second_score
+            if l1_hit is not None:
+                return l1_hit
 
-            l1_confident = (
-                bool(ranked_candidates)
-                and top_score >= settings.L1_HIGH_CONFIDENCE_THRESHOLD
-                and margin >= settings.L1_MARGIN_THRESHOLD
-                and not self._is_policy_refund_conflict(top_intent, msg_lower)
-            )
-            if l1_confident:
-                return IntentAnalysisResult(
-                    intent=top_intent,
-                    sentiment=sentiment,
-                    confidence=top_score,
-                    route_source="L1_SEMANTIC",
-                    rewritten_query=raw_msg,
-                    top_candidates=ranked_candidates[:3],
-                    query_vector=q_vec if l1_input == raw_msg else None,
-                )
-
-        # --- L2: 灰区 / 歧义 / 复合句 / 上下文指代 -> DeepSeek 结构化分类 + Query 改写 ---
+        # 3. L2: DeepSeek 结构化分类、指代改写与慢路径多意图判定
         l2_res = await deepseek_client.classify_intent_structured(
             raw_msg,
             valid_intents=list(VALID_INTENTS),
@@ -486,64 +498,19 @@ class IntentService:
         )
         if l2_res is not None:
             rewritten = l2_res["rewritten_query"]
-            reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg and rewritten == raw_msg) else None
-            use_slow_agent = self._should_route_to_tool_agent(
-                raw_msg, rewritten, l2_res["intent"], "L2_LLM"
-            )
             return IntentAnalysisResult(
                 intent=l2_res["intent"],
                 sentiment=l2_res["sentiment"],
                 confidence=l2_res["confidence"],
                 route_source="L2_LLM",
                 rewritten_query=rewritten,
-                top_candidates=ranked_candidates[:3],
-                query_vector=reusable_vec,
-                needs_tool_agent=use_slow_agent,
+                top_candidates=ranked[:3],
+                query_vector=reusable_vec if rewritten == raw_msg else None,
+                needs_tool_agent=bool(l2_res.get("needs_tool_agent", False)),
             )
 
-        # --- 离线/无 Key 兜底：优先命中确定性业务规则，其次按需回退 L1 向量阈值 ---
-        rule_intent, rule_sentiment = self._fallback_rule_classify(raw_msg)
-        reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg) else None
-        if rule_intent != "常规售后咨询":
-            return IntentAnalysisResult(
-                intent=rule_intent,
-                sentiment=rule_sentiment,
-                confidence=0.75,
-                route_source="L0_RULE_FALLBACK",
-                rewritten_query=raw_msg,
-                top_candidates=ranked_candidates[:3],
-                query_vector=reusable_vec,
-            )
-
-        if not l1_computed and raw_msg:
-            ranked_candidates, q_vec = await asyncio.to_thread(self._semantic_score_sync, l1_input)
-            reusable_vec = q_vec if (q_vec is not None and l1_input == raw_msg) else None
-
-        top_intent, top_score = ranked_candidates[0] if ranked_candidates else ("常规售后咨询", 0.0)
-        if (
-            ranked_candidates
-            and top_score >= settings.L1_FALLBACK_THRESHOLD
-            and not self._is_policy_refund_conflict(top_intent, msg_lower)
-        ):
-            return IntentAnalysisResult(
-                intent=top_intent,
-                sentiment=sentiment,
-                confidence=top_score,
-                route_source="L1_FALLBACK",
-                rewritten_query=raw_msg,
-                top_candidates=ranked_candidates[:3],
-                query_vector=reusable_vec,
-            )
-
-        return IntentAnalysisResult(
-            intent=rule_intent,
-            sentiment=rule_sentiment,
-            confidence=0.5,
-            route_source="L0_RULE_FALLBACK",
-            rewritten_query=raw_msg,
-            top_candidates=ranked_candidates[:3],
-            query_vector=reusable_vec,
-        )
+        # 4. 离线/无 Key 兜底
+        return await self._fallback_analyze(raw_msg, l1_input, sentiment, ranked, reusable_vec, l1_computed)
 
     def classify_query(self, user_message: str) -> Tuple[str, str]:
         """兼容同步调用接口：返回 (intent, sentiment)"""

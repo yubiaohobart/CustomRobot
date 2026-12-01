@@ -37,9 +37,10 @@ _INTENT_CLASSIFY_SYSTEM_PROMPT = (
     "9. handoff：客户明确要求人工客服、转人工、表达强烈投诉或拒绝机器人。\n\n"
     "可选 sentiment（必须严格精确匹配以下之一）：{valid_sentiments}\n\n"
     "请仅输出一个 JSON 对象，格式严格如下：\n"
-    '{{"intent": "...", "sentiment": "...", "rewritten_query": "...", "confidence": 0.92}}\n'
+    '{{"intent": "...", "sentiment": "...", "rewritten_query": "...", "needs_tool_agent": false, "confidence": 0.92}}\n'
     "要求：\n"
     "- rewritten_query：若当前提问含“它/这单/退掉吧”等指代或省略，结合历史对话和关联订单号改写为语义完整的一句话；若原句已清晰完整，直接保留原句。\n"
+    "- needs_tool_agent：仅当本轮同时包含多个诉求或需要跨系统核验（如查订单物流 + 核验7天/15天/1年保修资格 + 查政策或条件退款）时设为 true；单意图问答、纯查单、纯申请退款、纯否定咨询或寒暄均为 false。\n"
     "- 若客户是多意图复合句，优先判断需要业务动作（如退款/查单）或最核心诉求的意图；若仅否定退款（如“我不是要退款”），归类到其真实诉求。"
 )
 
@@ -431,7 +432,14 @@ class DeepSeekLLMClient:
             sentiment = parsed.get("sentiment") if parsed.get("sentiment") in valid_sentiments else "neutral"
             rewritten = str(parsed.get("rewritten_query") or "").strip() or user_message
             conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.85))))
-            return {"intent": intent, "sentiment": sentiment, "rewritten_query": rewritten, "confidence": conf}
+            needs_tool_agent = bool(parsed.get("needs_tool_agent", False)) and intent not in ("handoff", "常规售后咨询")
+            return {
+                "intent": intent,
+                "sentiment": sentiment,
+                "rewritten_query": rewritten,
+                "needs_tool_agent": needs_tool_agent,
+                "confidence": conf,
+            }
 
         default_timeout = self._timeout if self._timeout is not None else settings.LLM_TIMEOUT_SECONDS
         return await self.chat_json(
