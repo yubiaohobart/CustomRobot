@@ -16,7 +16,9 @@ fastapi_backend/tests/
 ├── test_knowledge_search.py     # Qdrant 向量知识切片、语义搜索与 Copilot 推荐测试
 ├── test_sessions_and_human.py   # 会话生命周期、人机转接快照、坐席接管与审计监控测试
 ├── test_chat_pipeline.py        # 智能客服核心问答流水线 (LangGraph + RAG + 意图与情绪) 测试
+├── eval_dataset.json            # 76 条 RAG 检索与漏斗 NLU 黄金评测集
 ├── run_tests.py                 # 一键免配置测试驱动脚本 (支持 Pytest 与内置驱动双模)
+├── run_eval.py                  # RAG 三路消融与三级漏斗 NLU 量化评测脚本
 └── README.md                    # 本测试说明文档
 ```
 
@@ -106,3 +108,23 @@ pytest tests/ -k "test_chat" -v
    - 每个用例执行前由 `conftest.py` 中的 `reset_memory_state` 钩子调用 `storage_service.clear_sessions_and_transfers()` 清理会话与转接日志，防止测试用例之间互相污染状态。
 3. **Pydantic 异常边界拦截校验**：
    - 包含了空 query、非法字段长度、超出范围的数值等边界参数校验测试（HTTP 422 预期断言）。
+
+---
+
+## 📊 RAG + 漏斗路由量化评测 (`run_eval.py`)
+
+针对 **Qdrant Hybrid RAG**（`dense_only` vs `sparse_only` vs `hybrid_rrf`）与 **三级漏斗 NLU**（`Rule-Only Baseline` vs `Cascade L0→L1→L2`）提供独立量化评测入口（不随 `pytest` 默认单测触发，避免额外模型调用）：
+
+```bash
+cd fastapi_backend
+
+# 全量评测并保存基准指标到 tests/eval_baseline_report.json
+python tests/run_eval.py --save
+
+# 离线模式（跳过 DeepSeek L2，纯测本地 Ollama BGE-M3 + jieba + 规则兜底）
+python tests/run_eval.py --offline --save
+
+# 仅跑 RAG 检索消融 / 仅跑 NLU 路由对比
+python tests/run_eval.py --mode rag --k 3
+python tests/run_eval.py --mode nlu
+```

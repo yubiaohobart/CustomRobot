@@ -1,0 +1,558 @@
+[
+  {
+    "id": "rag_7d_01",
+    "query": "签收几天内可以无理由退货？",
+    "category": "faq_policy",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_02",
+    "query": "刚收到货不喜欢，7天内完好不影响二次销售能退吗",
+    "category": "faq_policy",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_03",
+    "query": "买错了拍多了一件，七天无理由退换货有什么条件",
+    "category": "faq_policy",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_04",
+    "query": "7天无理由是从下单那天算还是签收那天算？",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_05",
+    "query": "东西拆了包装试了一下还能按七天无理由退吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_06",
+    "query": "你们商城2026版无理由退换货的具体规定是什么",
+    "category": "faq_policy",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_07",
+    "query": "收货第7天还能不能申请无理由退货？",
+    "category": "exact_numeric_token",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_08",
+    "query": "商品没拆吊牌也不影响二次销售，怎么办理退换货",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_09",
+    "query": "不是质量问题单纯不想要了能退货吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_7d_10",
+    "query": "无理由退换货政策适用范围有哪些要求",
+    "category": "faq_policy",
+    "expected_intent": "7天无理由退货政策",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_01",
+    "query": "七天无理由退货的寄回运费谁承担？",
+    "category": "faq_policy",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_02",
+    "query": "收到商品有破损故障，退换货来回快递费谁出？",
+    "category": "faq_policy",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_03",
+    "query": "黄金会员退货免运费权益怎么用，是不是平台补贴？",
+    "category": "faq_policy",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_04",
+    "query": "个人原因拍错退回，运费险没有的话要自己掏钱吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_05",
+    "query": "发错货了换货还要买家付邮费吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_06",
+    "query": "黄金会员以上等级退换货有没有包邮免运费特权",
+    "category": "faq_policy",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_07",
+    "query": "退货运费谁付",
+    "category": "short_standalone",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_08",
+    "query": "质量问题退货邮费是公司全额承担吗？",
+    "category": "faq_policy",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_09",
+    "query": "普通会员和黄金会员在退货运费承担上有什么区别",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_fee_10",
+    "query": "我不喜欢这件衣服寄回去邮费谁出",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "rag_spec_01",
+    "query": "哪些特殊商品不支持7天无理由退换货？",
+    "category": "faq_policy",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_02",
+    "query": "刻字个人定制的工艺品可以退货吗？",
+    "category": "faq_policy",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_03",
+    "query": "买的生鲜水果和鲜花不喜欢能7天无理由退吗",
+    "category": "faq_policy",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_04",
+    "query": "拆封后的软件激活码和充值卡能退钱吗？",
+    "category": "faq_policy",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_05",
+    "query": "贴身衣物比如内裤、泳裤拆封后可以退换吗",
+    "category": "faq_policy",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_06",
+    "query": "拆封过的母婴用品如果没有质量问题给退吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_07",
+    "query": "在线下载的数字化虚拟商品售出后能退款吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_08",
+    "query": "按需定制尺寸的工艺品非质量问题能退换货吗",
+    "category": "faq_policy",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_09",
+    "query": "鲜活易腐商品在你们平台支持无理由退货吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_spec_10",
+    "query": "紫砂壶私人刻字后不想要了能不能退",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "rag_refund_time_01",
+    "query": "退款多久能到账？",
+    "category": "short_standalone",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_02",
+    "query": "退货寄回仓库后一般多少小时完成质检入库？",
+    "category": "exact_numeric_token",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_03",
+    "query": "微信和支付宝零钱付款的退款几天能收到？",
+    "category": "faq_policy",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_04",
+    "query": "用信用卡付款的，质检合格后几天退回银行卡？",
+    "category": "exact_numeric_token",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_05",
+    "query": "借记卡支付的退款打款时间需要几个工作日",
+    "category": "faq_policy",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_06",
+    "query": "48小时质检通过后钱是原路退回吗",
+    "category": "exact_numeric_token",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_07",
+    "query": "我退的东西快递显示签收了，啥时候钱能打给我",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_08",
+    "query": "支付宝退款是不是即时到账？",
+    "category": "faq_policy",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_09",
+    "query": "信用卡退钱为什么比借记卡慢，要等3到5个工作日吗",
+    "category": "exact_numeric_token",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_refund_time_10",
+    "query": "退款到账时效和各支付渠道打款周期是多少",
+    "category": "faq_policy",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "rag_warranty_01",
+    "query": "电子产品保修期是几年，支持全国联保吗？",
+    "category": "faq_policy",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_02",
+    "query": "收货第10天出现非人为硬件故障，可以免费换新机吗？",
+    "category": "exact_numeric_token",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_03",
+    "query": "设备不小心进水或者摔坏了还能免费保修吗",
+    "category": "faq_policy",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_04",
+    "query": "超过7天但在15天内坏了怎么申请换新",
+    "category": "exact_numeric_token",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_05",
+    "query": "自己私自拆修过的主机还能享受1年联保吗",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_06",
+    "query": "人为摔落损坏去维修是不是要收配件成本费？",
+    "category": "faq_policy",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_07",
+    "query": "投影仪用了两个月突然不开机，质保怎么算",
+    "category": "colloquial_paraphrase",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_08",
+    "query": "耳机在1年全国联保期内坏了怎么维修",
+    "category": "faq_policy",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_09",
+    "query": "非人为损坏15天内换新机政策是什么",
+    "category": "exact_numeric_token",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "rag_warranty_10",
+    "query": "硬件保修范围包含哪些，什么情况不免费修",
+    "category": "faq_policy",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "nlu_order_01",
+    "query": "帮我查一下订单 ORD-2026-8801 的物流到哪了",
+    "category": "order_and_refund_action",
+    "expected_intent": "订单查询与物流追踪",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_order_02",
+    "query": "我买的降噪耳机什么时候发货，能查下快递运单号吗",
+    "category": "order_and_refund_action",
+    "expected_intent": "订单查询与物流追踪",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_order_03",
+    "query": "查一下我的收件地址和包裹签收状态",
+    "category": "order_and_refund_action",
+    "expected_intent": "订单查询与物流追踪",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_order_04",
+    "query": "ORD-2026-1002",
+    "category": "exact_numeric_token",
+    "expected_intent": "订单查询与物流追踪",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_order_05",
+    "query": "快递几天了怎么还没送到，帮我查下物流进度",
+    "category": "order_and_refund_action",
+    "expected_intent": "订单查询与物流追踪",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_refund_01",
+    "query": "我要申请退款，把这单直接退钱给我",
+    "category": "order_and_refund_action",
+    "expected_intent": "退款申请与审批",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_refund_02",
+    "query": "帮我办理退货退款吧，商品我不想要了",
+    "category": "order_and_refund_action",
+    "expected_intent": "退款申请与审批",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_refund_03",
+    "query": "提交退款申请 ORD-2026-8801",
+    "category": "order_and_refund_action",
+    "expected_intent": "退款申请与审批",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_refund_04",
+    "query": "确认提交退款",
+    "category": "order_and_refund_action",
+    "confirm_action": "confirm",
+    "expected_intent": "退款申请与审批",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_handoff_01",
+    "query": "你们机器人根本听不懂，马上帮我转人工客服！",
+    "category": "handoff_guard",
+    "expected_intent": "handoff",
+    "expected_sentiment": "frustrated",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_handoff_02",
+    "query": "我要去12315投诉你们，别用机器人了",
+    "category": "handoff_guard",
+    "expected_intent": "handoff",
+    "expected_sentiment": "angry",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_handoff_03",
+    "query": "等了两天都没人处理，但是我只要找人工主管解决",
+    "category": "handoff_guard",
+    "expected_intent": "handoff",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_handoff_04",
+    "query": "请帮我转接人工售后专员",
+    "category": "handoff_guard",
+    "expected_intent": "handoff",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_chitchat_01",
+    "query": "你好！",
+    "category": "chitchat_boundary",
+    "expected_intent": "常规售后咨询",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_chitchat_02",
+    "query": "好的，谢谢你",
+    "category": "chitchat_boundary",
+    "expected_intent": "常规售后咨询",
+    "expected_sentiment": "calm",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_chitchat_03",
+    "query": "你好，我要退款",
+    "category": "chitchat_boundary",
+    "expected_intent": "退款申请与审批",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_chitchat_04",
+    "query": "在吗，查下订单",
+    "category": "chitchat_boundary",
+    "expected_intent": "订单查询与物流追踪",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_neg_01",
+    "query": "我不是要投诉，只是问一下退货运费谁出",
+    "category": "negation_adversarial",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "nlu_neg_02",
+    "query": "我不是要退货，只是问下耳机保修期有多久",
+    "category": "negation_adversarial",
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  },
+  {
+    "id": "nlu_neg_03",
+    "query": "不想退掉订单，只是顺便问下退款一般几天到账",
+    "category": "negation_adversarial",
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "nlu_neg_04",
+    "query": "不用转人工，我就问一下黄金会员退货免运费吗",
+    "category": "negation_adversarial",
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "nlu_coref_01",
+    "query": "那运费谁出？",
+    "category": "multi_turn_coreference",
+    "recent_messages": [
+      {"role": "user", "content": "刚买了个空气炸锅不想要了，7天无理由怎么退"},
+      {"role": "assistant", "content": "在签收7天内保持商品完好即可申请7天无理由退货。"}
+    ],
+    "expected_intent": "退换货运费承担与会员权益",
+    "expected_doc_title": "1. 7天无理由退货政策"
+  },
+  {
+    "id": "nlu_coref_02",
+    "query": "退掉吧",
+    "category": "multi_turn_coreference",
+    "recent_messages": [
+      {"role": "user", "content": "帮我查一下订单 ORD-2026-8801"},
+      {"role": "assistant", "content": "您的降噪耳机订单 ORD-2026-8801 已签收。"}
+    ],
+    "expected_intent": "退款申请与审批",
+    "expected_doc_title": null
+  },
+  {
+    "id": "nlu_coref_03",
+    "query": "刚才那个刻字紫砂壶如果拆封了还能退吗",
+    "category": "multi_turn_coreference",
+    "recent_messages": [
+      {"role": "user", "content": "我上周定制了一个刻字紫砂壶"},
+      {"role": "assistant", "content": "已为您查到定制刻字紫砂壶的订单记录，请问有什么可以帮您？"}
+    ],
+    "expected_intent": "特殊不可退换商品范围",
+    "expected_doc_title": "2. 不支持7天无理由退换的特殊商品"
+  },
+  {
+    "id": "nlu_coref_04",
+    "query": "这单如果质检通过后大概几天到账",
+    "category": "multi_turn_coreference",
+    "recent_messages": [
+      {"role": "user", "content": "我把耳机寄回去退货了"},
+      {"role": "assistant", "content": "收到，仓库签收后会安排质检。"}
+    ],
+    "expected_intent": "退款到账时效查询",
+    "expected_doc_title": "3. 退款到账时间"
+  },
+  {
+    "id": "nlu_coref_05",
+    "query": "它要是人为摔坏了也能免费修吗",
+    "category": "multi_turn_coreference",
+    "recent_messages": [
+      {"role": "user", "content": "我买的高端投影仪还在1年联保期内"},
+      {"role": "assistant", "content": "全系电子产品享有1年全国联保服务。"}
+    ],
+    "expected_intent": "1年联保与硬件保修条款",
+    "expected_doc_title": "4. 维修与保修条款"
+  }
+]
