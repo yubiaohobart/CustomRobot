@@ -1,15 +1,25 @@
 """
-快慢双路径之慢路径执行器：有界并发 Tool-Calling Agent (Bounded Tool-Calling Executor)
-核心设计原则（对齐工业级 Agent 规范）：
-1. 读自由、写受控：只读工具 (query_order / search_knowledge / check_after_sales_eligibility) 允许单轮并发调用；
-   写操作 (request_refund_card) 严禁直接改库，只允许触发并移交至 LangGraph interrupt() 人工确认卡片门控。
-2. 有界预算：严格限制 max_steps (默认 3) 与单工具超时，超出步数强制收敛输出，杜绝死循环与 Token 爆炸。
+快慢双路径之慢路径执行器：基于 LangChain @tool + LangGraph ToolNode 的有界并发 Agent
+核心设计原则：
+1. 标准框架原语：使用 @tool 声明工具与参数描述，convert_to_openai_tool 生成 OpenAI Schema，
+   LangGraph ToolNode 原生并发调度 (asyncio.gather) 与错误捕获 (handle_tool_errors=True)。
+2. 服务端上下文隔离：客户画像与请求级查单合并 (_RequestToolContext) 通过 RunnableConfig 注入，
+   对大模型完全不可见，从协议层杜绝 Prompt 注入伪造身份，并避免同轮并发查单重复访问 PostgreSQL。
+3. 写受控与有界预算：request_refund_card 仅触发 LangGraph interrupt() 确认卡片门控；
+   严格限制 max_steps (默认 3) 与工具批超时，超步强制无工具收敛输出。
 """
 
 import asyncio
+from dataclasses import dataclass, field
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
+
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import tool
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from langgraph.prebuilt import ToolNode
 
 from config import settings
 from core.llm import deepseek_client
@@ -17,80 +27,152 @@ from core.qdrant_store import qdrant_store
 from services.order_service import order_service
 from workflow.state import Hit
 
-AGENT_TOOLS: List[Dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "query_order",
-            "description": "只读查询归属当前客户的订单详情、商品明细、实付金额与最新快递物流轨迹。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "order_id_or_keyword": {
-                        "type": "string",
-                        "description": "订单编号（如 ORD-2026-8801）或商品关键词/别名（如 扫地机器人、降噪耳机）",
-                    }
-                },
-                "required": ["order_id_or_keyword"],
-            },
+
+@dataclass
+class _RequestToolContext:
+    """单次 Agent 请求作用域上下文：封装客户画像与同轮并发查单合并"""
+
+    user_profile: Dict[str, Any]
+    _order_tasks: Dict[str, asyncio.Task[Optional[Dict[str, Any]]]] = field(default_factory=dict)
+
+    async def get_order(self, order_id_or_keyword: str) -> Optional[Dict[str, Any]]:
+        kw = (order_id_or_keyword or "").strip()
+        if not kw:
+            return None
+        key = kw.upper()
+        task = self._order_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(
+                asyncio.to_thread(order_service.detect_and_query_order, kw, self.user_profile)
+            )
+            self._order_tasks[key] = task
+        try:
+            return await task
+        except Exception:
+            self._order_tasks.pop(key, None)
+            raise
+
+
+def _get_tool_ctx(config: RunnableConfig) -> Tuple[Dict[str, Any], Optional[_RequestToolContext]]:
+    cfg = (config or {}).get("configurable") or {}
+    ctx = cfg.get("tool_ctx")
+    if isinstance(ctx, _RequestToolContext):
+        return ctx.user_profile, ctx
+    profile = cfg.get("user_profile")
+    return (profile if isinstance(profile, dict) else {}), None
+
+
+async def _fetch_owned_order(
+    order_id_or_keyword: str,
+    config: RunnableConfig,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    profile, ctx = _get_tool_ctx(config)
+    if ctx is not None:
+        return profile, await ctx.get_order(order_id_or_keyword)
+    kw = (order_id_or_keyword or "").strip()
+    if not kw:
+        return profile, None
+    order = await asyncio.to_thread(order_service.detect_and_query_order, kw, profile)
+    return profile, order
+
+
+@tool
+async def query_order(
+    order_id_or_keyword: Annotated[str, "订单编号（如 ORD-2026-8801）或商品关键词/别名（如 扫地机器人、降噪耳机）"],
+    config: RunnableConfig,
+) -> str:
+    """只读查询归属当前客户的订单详情、商品明细、实付金额与最新快递物流轨迹。"""
+    _, order = await _fetch_owned_order(order_id_or_keyword, config)
+    if not order:
+        return json.dumps({"found": False, "message": "未命中归属当前客户的订单"}, ensure_ascii=False)
+    summary = order_service.format_order_summary_text(order)
+    return json.dumps(
+        {"found": True, "orderId": order.get("orderId"), "summary": summary},
+        ensure_ascii=False,
+    )
+
+
+@tool
+async def search_knowledge(
+    query: Annotated[str, "需要检索的政策子问题或核心关键词"],
+    config: RunnableConfig,
+    top_k: Annotated[int, "返回条款条数（1~5，默认3）"] = 3,
+) -> str:
+    """只读检索 XX商城售后服务与退换货政策知识库（支持按子问题拆词多次或并发检索）。"""
+    del config  # 保留 RunnableConfig 注入签名以兼容 ToolNode 统一调度
+    try:
+        k = max(1, min(5, int(top_k)))
+    except Exception:
+        k = settings.TOP_K_RETRIEVAL
+
+    raw_hits = await asyncio.to_thread(qdrant_store.similarity_search, query.strip(), k=k)
+    filtered: List[Hit] = qdrant_store.format_filtered_hits(raw_hits)
+    return json.dumps(
+        {
+            "count": len(filtered),
+            "clauses": [
+                {
+                    "id": h["id"],
+                    "title": h["title"],
+                    "score": h["score"],
+                    "content": h["snippet"],
+                }
+                for h in filtered
+            ],
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_knowledge",
-            "description": "只读检索 XX商城售后服务与退换货政策知识库（支持按子问题拆词多次或并发检索）。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "需要检索的政策子问题或核心关键词",
-                    },
-                    "top_k": {
-                        "type": "integer",
-                        "description": "返回条款条数（1~5，默认3）",
-                    },
-                },
-                "required": ["query"],
+        ensure_ascii=False,
+    )
+
+
+@tool
+async def check_after_sales_eligibility(
+    order_id_or_keyword: Annotated[str, "订单编号或商品关键词"],
+    config: RunnableConfig,
+) -> str:
+    """只读核验订单的 7 天无理由退货期、会员退货运费补贴、15 天免费换新/1 年联保资格以及退款审批门槛。"""
+    profile, order = await _fetch_owned_order(order_id_or_keyword, config)
+    if not order:
+        return json.dumps(
+            {
+                "found": False,
+                "message": "未找到归属当前客户的对应订单，无法精确核验订单级售后时效；可依据商城通用政策答复。",
             },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "check_after_sales_eligibility",
-            "description": "只读核验订单的 7 天无理由退货期、会员退货运费补贴、15 天免费换新/1 年联保资格以及退款审批门槛。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "order_id_or_keyword": {
-                        "type": "string",
-                        "description": "订单编号或商品关键词",
-                    }
-                },
-                "required": ["order_id_or_keyword"],
+            ensure_ascii=False,
+        )
+    elig = order_service.check_after_sales_eligibility(order_id_or_keyword, profile, order=order)
+    return json.dumps(elig, ensure_ascii=False)
+
+
+@tool
+async def request_refund_card(
+    order_id_or_keyword: Annotated[str, "待退款的订单编号或商品关键词"],
+    config: RunnableConfig,
+) -> str:
+    """触发退款二次确认卡片门控（写操作安全边界）。不会直接执行扣款，仅在客户明确提出立即退款/退货退款时调用。"""
+    _, order = await _fetch_owned_order(order_id_or_keyword, config)
+    if not order:
+        return json.dumps(
+            {
+                "accepted": False,
+                "refundGate": False,
+                "message": "未找到归属当前客户的有效订单，请提示用户提供准确订单编号",
             },
+            ensure_ascii=False,
+        )
+    return json.dumps(
+        {
+            "accepted": True,
+            "refundGate": True,
+            "orderId": order.get("orderId"),
+            "message": "已通过安全门控校验，即将移交 LangGraph interrupt() 弹出退款确认卡片",
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "request_refund_card",
-            "description": "触发退款二次确认卡片门控（写操作安全边界）。不会直接执行扣款，仅在客户明确提出立即退款/退货退款时调用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "order_id_or_keyword": {
-                        "type": "string",
-                        "description": "待退款的订单编号或商品关键词",
-                    },
-                },
-                "required": ["order_id_or_keyword"],
-            },
-        },
-    },
-]
+        ensure_ascii=False,
+    )
+
+
+_TOOLS = [query_order, search_knowledge, check_after_sales_eligibility, request_refund_card]
+AGENT_TOOLS: List[Dict[str, Any]] = [convert_to_openai_tool(t) for t in _TOOLS]
+_TOOL_NODE = ToolNode(_TOOLS, handle_tool_errors=True)
 
 _TOOL_AGENT_SYSTEM_PROMPT = (
     "你是 XX商城 的资深售后智能体规划器，负责处理包含多个诉求或需要跨系统取证的复杂客户咨询。\n"
@@ -103,103 +185,16 @@ _TOOL_AGENT_SYSTEM_PROMPT = (
 )
 
 
-def _safe_parse_args(raw_args: Any) -> Dict[str, Any]:
-    if isinstance(raw_args, dict):
-        return raw_args
-    if not isinstance(raw_args, str) or not raw_args.strip():
+def _safe_parse_json(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw_args)
+        parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
-
-
-async def _run_single_tool(
-    tool_call: Dict[str, Any],
-    *,
-    user_profile: Dict[str, Any],
-) -> Dict[str, Any]:
-    fn = tool_call.get("function") or {}
-    name = fn.get("name", "")
-    args = _safe_parse_args(fn.get("arguments"))
-    timeout_sec = settings.AGENT_TOOL_TIMEOUT_SECONDS
-
-    async def _dispatch() -> Dict[str, Any]:
-        if name == "query_order":
-            kw = str(args.get("order_id_or_keyword") or "").strip()
-            order = await asyncio.to_thread(order_service.detect_and_query_order, kw, user_profile)
-            if not order:
-                return {"tool": name, "ok": True, "order_id": None, "payload": {"found": False, "message": "未命中归属当前客户的订单"}}
-            summary = order_service.format_order_summary_text(order)
-            return {
-                "tool": name,
-                "ok": True,
-                "order_id": order.get("orderId"),
-                "payload": {"found": True, "orderId": order.get("orderId"), "summary": summary},
-            }
-
-        if name == "search_knowledge":
-            q = str(args.get("query") or "").strip()
-            raw_k = args.get("top_k", settings.TOP_K_RETRIEVAL)
-            try:
-                k = max(1, min(5, int(raw_k)))
-            except Exception:
-                k = settings.TOP_K_RETRIEVAL
-
-            raw_hits = await asyncio.to_thread(qdrant_store.similarity_search, q, k=k)
-            filtered: List[Hit] = qdrant_store.format_filtered_hits(raw_hits)
-            return {
-                "tool": name,
-                "ok": True,
-                "hits": filtered,
-                "payload": {
-                    "count": len(filtered),
-                    "clauses": [{"title": h["title"], "score": h["score"], "content": h["snippet"]} for h in filtered],
-                },
-            }
-
-        if name == "check_after_sales_eligibility":
-            kw = str(args.get("order_id_or_keyword") or "").strip()
-            elig = await asyncio.to_thread(order_service.check_after_sales_eligibility, kw, user_profile)
-            return {
-                "tool": name,
-                "ok": True,
-                "order_id": elig.get("orderId") if elig.get("found") else None,
-                "payload": elig,
-            }
-
-        if name == "request_refund_card":
-            kw = str(args.get("order_id_or_keyword") or "").strip()
-            order = await asyncio.to_thread(order_service.detect_and_query_order, kw, user_profile)
-            if not order:
-                return {
-                    "tool": name,
-                    "ok": True,
-                    "refund_gate": False,
-                    "payload": {"accepted": False, "message": "未找到归属当前客户的有效订单，请提示用户提供准确订单编号"},
-                }
-            return {
-                "tool": name,
-                "ok": True,
-                "refund_gate": True,
-                "order_id": order.get("orderId"),
-                "payload": {
-                    "accepted": True,
-                    "orderId": order.get("orderId"),
-                    "message": "已通过安全门控校验，即将移交 LangGraph interrupt() 弹出退款确认卡片",
-                },
-            }
-
-        return {"tool": name, "ok": False, "payload": {"error": f"未知或未授权的工具: {name}"}}
-
-    try:
-        result = await asyncio.wait_for(_dispatch(), timeout=timeout_sec)
-    except Exception as exc:
-        result = {"tool": name, "ok": False, "payload": {"error": f"工具执行异常: {type(exc).__name__}: {exc}"}}
-
-    result["tool_call_id"] = tool_call.get("id", "")
-    return result
 
 
 async def run_bounded_tool_agent(
@@ -212,7 +207,7 @@ async def run_bounded_tool_agent(
     initial_intent: str,
 ) -> Dict[str, Any]:
     """
-    执行有界并发 Tool-Calling 循环（最多 settings.AGENT_MAX_STEPS 轮）：
+    执行基于 @tool + ToolNode 的有界并发 Tool-Calling 循环（最多 settings.AGENT_MAX_STEPS 轮）：
     返回字段可直接合并至 LangGraph AgentState。
     """
     profile = user_profile or {}
@@ -239,6 +234,8 @@ async def run_bounded_tool_agent(
         {"role": "user", "content": user_context},
     ]
 
+    ctx = _RequestToolContext(user_profile=profile)
+    tool_config: RunnableConfig = {"configurable": {"user_profile": profile, "tool_ctx": ctx}}
     max_steps = max(1, settings.AGENT_MAX_STEPS)
     hits_by_id: Dict[str, Hit] = {}
     resolved_order_id: Optional[str] = None
@@ -278,35 +275,73 @@ async def run_bounded_tool_agent(
         if res.assistant_message:
             messages.append(res.assistant_message)
 
-        t_tools = time.perf_counter()
-        outcomes = await asyncio.gather(
-            *[_run_single_tool(tc, user_profile=profile) for tc in res.tool_calls]
+        ai_msg = AIMessage(
+            content=res.content or "",
+            tool_calls=[
+                {
+                    "id": tc.get("id", ""),
+                    "name": (tc.get("function") or {}).get("name", ""),
+                    "args": _safe_parse_json((tc.get("function") or {}).get("arguments")),
+                    "type": "tool_call",
+                }
+                for tc in res.tool_calls
+            ],
         )
-        tools_ms = int((time.perf_counter() - t_tools) * 1000)
-        tool_names: List[str] = []
 
-        for out in outcomes:
-            tool_names.append(out["tool"])
-            if out.get("order_id"):
-                resolved_order_id = out["order_id"]
-            for h in out.get("hits") or []:
-                prev = hits_by_id.get(h["id"])
-                if prev is None or h["score"] > prev["score"]:
-                    hits_by_id[h["id"]] = h
-            if out.get("refund_gate"):
+        t_tools = time.perf_counter()
+        try:
+            node_out = await asyncio.wait_for(
+                _TOOL_NODE.ainvoke({"messages": [ai_msg]}, config=tool_config),
+                timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
+            )
+            tool_msgs: List[ToolMessage] = list((node_out or {}).get("messages") or [])
+        except asyncio.TimeoutError:
+            tool_msgs = [
+                ToolMessage(
+                    content=json.dumps({"error": "工具执行超时，请基于已有信息作答或建议转人工处理"}, ensure_ascii=False),
+                    tool_call_id=tc["id"],
+                    name=tc["name"],
+                )
+                for tc in ai_msg.tool_calls
+            ]
+        tools_ms = int((time.perf_counter() - t_tools) * 1000)
+
+        tool_labels: List[str] = []
+        for tm in tool_msgs:
+            t_name = getattr(tm, "name", "") or "tool"
+            t_content = tm.content if isinstance(tm.content, str) else json.dumps(tm.content, ensure_ascii=False)
+            tool_labels.append(t_name)
+
+            parsed = _safe_parse_json(t_content)
+            if parsed.get("orderId"):
+                resolved_order_id = parsed["orderId"]
+            for clause in parsed.get("clauses") or []:
+                cid = clause.get("id")
+                if not cid:
+                    continue
+                hit: Hit = {
+                    "id": cid,
+                    "title": clause.get("title", ""),
+                    "score": float(clause.get("score") or 0.0),
+                    "snippet": clause.get("content", ""),
+                }
+                prev = hits_by_id.get(cid)
+                if prev is None or hit["score"] > prev["score"]:
+                    hits_by_id[cid] = hit
+            if parsed.get("refundGate"):
                 refund_gate_triggered = True
 
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": out["tool_call_id"],
-                    "content": json.dumps(out["payload"], ensure_ascii=False),
+                    "tool_call_id": tm.tool_call_id,
+                    "content": t_content,
                 }
             )
 
-        mode_tag = "并发调用" if len(tool_names) > 1 else "调用"
+        mode_tag = "ToolNode并发" if len(tool_labels) > 1 else "ToolNode调用"
         traces.append(
-            f"bounded_agent[step{step}]: {mode_tag} [{', '.join(tool_names)}] (LLM={res.latency_ms}ms, Tools={tools_ms}ms)"
+            f"bounded_agent[step{step}]: {mode_tag} [{', '.join(tool_labels)}] (LLM={res.latency_ms}ms, Tools={tools_ms}ms)"
         )
 
         if refund_gate_triggered and resolved_order_id:
@@ -315,7 +350,6 @@ async def run_bounded_tool_agent(
             )
             return _build_result(intent="退款申请与审批")
 
-    # 达到 max_steps 仍未产文：强制无工具收敛调用，防死循环
     if not final_reply and len(messages) > 2:
         messages.append(
             {

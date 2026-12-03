@@ -500,9 +500,11 @@ class OrderService:
         self,
         order_id_or_keyword: str,
         user_profile: Optional[Dict[str, Any]] = None,
+        *,
+        order: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """只读核验订单的 7 天退货期、运费补贴、15 天换新/1 年联保与退款审核门槛"""
-        order = self.detect_and_query_order(order_id_or_keyword, user_profile)
+        order = order if order is not None else self.detect_and_query_order(order_id_or_keyword, user_profile)
         if not order:
             return {
                 "found": False,
