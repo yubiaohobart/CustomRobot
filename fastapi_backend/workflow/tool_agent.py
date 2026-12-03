@@ -1,24 +1,27 @@
 """
-快慢双路径之慢路径执行器：基于 LangChain @tool + LangGraph ToolNode 的有界并发 Agent
-核心设计原则：
-1. 标准框架原语：使用 @tool 声明工具与参数描述，convert_to_openai_tool 生成 OpenAI Schema，
-   LangGraph ToolNode 原生并发调度 (asyncio.gather) 与错误捕获 (handle_tool_errors=True)。
-2. 服务端上下文隔离：客户画像与请求级查单合并 (_RequestToolContext) 通过 RunnableConfig 注入，
-   对大模型完全不可见，从协议层杜绝 Prompt 注入伪造身份，并避免同轮并发查单重复访问 PostgreSQL。
-3. 写受控与有界预算：request_refund_card 仅触发 LangGraph interrupt() 确认卡片门控；
-   严格限制 max_steps (默认 3) 与工具批超时，超步强制无工具收敛输出。
+快慢双路径之慢路径执行器：LangGraph 子图 + @tool + ToolNode 有界并发 Agent
+核心设计：
+1. 原生图拓扑：在局部 StateGraph 中注册 "agent" 节点与 "tools" 节点 (ToolNode)，
+   通过条件边构建 START -> agent -> tools -> agent -> END 闭环；
+   子图不绑定 Checkpointer，中间 ToolMessage 不污染主图 AgentState 与 PostgreSQL 断点。
+2. 声明式工具：使用 @tool 与 convert_to_openai_tool 自动生成 AGENT_TOOLS Schema，
+   ToolNode 原生并发调度 (asyncio.gather) 与错误捕获 (handle_tool_errors=True)。
+3. 隔离与安全边界：客户画像、同轮查单合并上下文 (_RequestToolContext) 通过 RunnableConfig 注入，
+   对大模型完全不可见；写操作 request_refund_card 仅触发并移交主图 order_refund interrupt() 门控。
 """
 
 import asyncio
 from dataclasses import dataclass, field
 import json
 import time
-from typing import Annotated, Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple, TypedDict
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
 from config import settings
@@ -43,7 +46,10 @@ class _RequestToolContext:
         task = self._order_tasks.get(key)
         if task is None:
             task = asyncio.create_task(
-                asyncio.to_thread(order_service.detect_and_query_order, kw, self.user_profile)
+                asyncio.wait_for(
+                    asyncio.to_thread(order_service.detect_and_query_order, kw, self.user_profile),
+                    timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
+                )
             )
             self._order_tasks[key] = task
         try:
@@ -72,7 +78,10 @@ async def _fetch_owned_order(
     kw = (order_id_or_keyword or "").strip()
     if not kw:
         return profile, None
-    order = await asyncio.to_thread(order_service.detect_and_query_order, kw, profile)
+    order = await asyncio.wait_for(
+        asyncio.to_thread(order_service.detect_and_query_order, kw, profile),
+        timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
+    )
     return profile, order
 
 
@@ -105,7 +114,10 @@ async def search_knowledge(
     except Exception:
         k = settings.TOP_K_RETRIEVAL
 
-    raw_hits = await asyncio.to_thread(qdrant_store.similarity_search, query.strip(), k=k)
+    raw_hits = await asyncio.wait_for(
+        asyncio.to_thread(qdrant_store.similarity_search, query.strip(), k=k),
+        timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
+    )
     filtered: List[Hit] = qdrant_store.format_filtered_hits(raw_hits)
     return json.dumps(
         {
@@ -172,7 +184,6 @@ async def request_refund_card(
 
 _TOOLS = [query_order, search_knowledge, check_after_sales_eligibility, request_refund_card]
 AGENT_TOOLS: List[Dict[str, Any]] = [convert_to_openai_tool(t) for t in _TOOLS]
-_TOOL_NODE = ToolNode(_TOOLS, handle_tool_errors=True)
 
 _TOOL_AGENT_SYSTEM_PROMPT = (
     "你是 XX商城 的资深售后智能体规划器，负责处理包含多个诉求或需要跨系统取证的复杂客户咨询。\n"
@@ -197,6 +208,218 @@ def _safe_parse_json(raw: Any) -> Dict[str, Any]:
         return {}
 
 
+class _ToolAgentState(TypedDict, total=False):
+    """慢路径局部子图内部状态（不写入主图 Checkpointer）"""
+
+    messages: Annotated[List[AnyMessage], add_messages]
+    system_prompt: str
+    initial_intent: str
+    intent: str
+    step: int
+    max_steps: int
+    last_llm_ms: int
+    order_id: Optional[str]
+    hits_by_id: Dict[str, Hit]
+    reply: Optional[str]
+    handoff: bool
+    trace: List[str]
+
+
+def _to_openai_messages(system_prompt: str, lc_messages: List[AnyMessage]) -> List[Dict[str, Any]]:
+    oai: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for msg in lc_messages:
+        if isinstance(msg, AIMessage):
+            item: Dict[str, Any] = {"role": "assistant", "content": str(msg.content or "")}
+            if getattr(msg, "tool_calls", None):
+                item["tool_calls"] = [
+                    {
+                        "id": tc.get("id", ""),
+                        "type": "function",
+                        "function": {
+                            "name": tc.get("name", ""),
+                            "arguments": json.dumps(tc.get("args") or {}, ensure_ascii=False),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            oai.append(item)
+        elif isinstance(msg, ToolMessage):
+            oai.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id,
+                    "content": msg.content if isinstance(msg.content, str) else json.dumps(msg.content, ensure_ascii=False),
+                }
+            )
+        else:
+            oai.append({"role": "user", "content": str(msg.content or "")})
+    return oai
+
+
+def _collect_trailing_tool_results(
+    lc_messages: List[AnyMessage],
+    *,
+    step: int,
+    last_llm_ms: int,
+    resolved_order_id: Optional[str],
+    hits_by_id: Dict[str, Hit],
+    traces: List[str],
+) -> Tuple[Optional[str], bool]:
+    trailing: List[ToolMessage] = []
+    for msg in reversed(lc_messages):
+        if isinstance(msg, ToolMessage):
+            trailing.append(msg)
+        else:
+            break
+    if not trailing:
+        return resolved_order_id, False
+
+    trailing.reverse()
+    tool_labels: List[str] = []
+    refund_gate_triggered = False
+
+    for tm in trailing:
+        tool_labels.append(getattr(tm, "name", "") or "tool")
+        t_content = tm.content if isinstance(tm.content, str) else json.dumps(tm.content, ensure_ascii=False)
+        parsed = _safe_parse_json(t_content)
+        if parsed.get("orderId"):
+            resolved_order_id = parsed["orderId"]
+        for clause in parsed.get("clauses") or []:
+            cid = clause.get("id")
+            if not cid:
+                continue
+            hit: Hit = {
+                "id": cid,
+                "title": clause.get("title", ""),
+                "score": float(clause.get("score") or 0.0),
+                "snippet": clause.get("content", ""),
+            }
+            prev = hits_by_id.get(cid)
+            if prev is None or hit["score"] > prev["score"]:
+                hits_by_id[cid] = hit
+        if parsed.get("refundGate"):
+            refund_gate_triggered = True
+
+    mode_tag = "ToolNode并发" if len(tool_labels) > 1 else "ToolNode调用"
+    traces.append(f"bounded_agent[step{step}]: {mode_tag} [{', '.join(tool_labels)}] (LLM={last_llm_ms}ms)")
+    return resolved_order_id, refund_gate_triggered
+
+
+async def _agent_llm_node(state: _ToolAgentState) -> Dict[str, Any]:
+    """慢路径决策节点：聚合上一轮 ToolNode 输出、检查退款门控与步数预算，并调用 DeepSeek"""
+    lc_messages = list(state.get("messages") or [])
+    step = int(state.get("step") or 0)
+    max_steps = max(1, int(state.get("max_steps") or settings.AGENT_MAX_STEPS))
+    hits_by_id = dict(state.get("hits_by_id") or {})
+    traces = list(state.get("trace") or [])
+    resolved_order_id, refund_gate_triggered = _collect_trailing_tool_results(
+        lc_messages,
+        step=step,
+        last_llm_ms=int(state.get("last_llm_ms") or 0),
+        resolved_order_id=state.get("order_id"),
+        hits_by_id=hits_by_id,
+        traces=traces,
+    )
+
+    if refund_gate_triggered and resolved_order_id:
+        traces.append(
+            f"bounded_agent: 捕获写操作 request_refund_card，移交订单 [{resolved_order_id}] 至 order_refund interrupt() 安全门控"
+        )
+        return {
+            "intent": "退款申请与审批",
+            "order_id": resolved_order_id,
+            "hits_by_id": hits_by_id,
+            "trace": traces,
+        }
+
+    next_step = step + 1
+    system_prompt = state.get("system_prompt") or _TOOL_AGENT_SYSTEM_PROMPT
+    oai_messages = _to_openai_messages(system_prompt, lc_messages)
+
+    if next_step > max_steps:
+        converge_prompt = "已达到工具调用步数上限，请立即停止调用任何工具，直接基于上述已获取的事实给出完整准确的最终答复。"
+        oai_messages.append({"role": "user", "content": converge_prompt})
+        conv_res = await deepseek_client.chat_with_tools(oai_messages, tools=None, tool_choice=None)
+        if conv_res.ok and conv_res.content:
+            traces.append(
+                f"bounded_agent[converge]: 达到 max_steps={max_steps} 步数封顶，强制收敛输出 ({conv_res.latency_ms}ms)"
+            )
+            return {
+                "messages": [HumanMessage(content=converge_prompt), AIMessage(content=conv_res.content)],
+                "order_id": resolved_order_id,
+                "hits_by_id": hits_by_id,
+                "reply": conv_res.content,
+                "trace": traces,
+            }
+        traces.append("bounded_agent[escalation]: 强制收敛失败，升级人工坐席兜底")
+        return {
+            "order_id": resolved_order_id,
+            "hits_by_id": hits_by_id,
+            "handoff": True,
+            "trace": traces,
+        }
+
+    res = await deepseek_client.chat_with_tools(oai_messages, tools=AGENT_TOOLS, tool_choice="auto")
+    if not res.ok:
+        traces.append(f"bounded_agent[step{next_step}]: LLM 调用失败 ({res.error})，升级人工坐席兜底")
+        return {
+            "step": next_step,
+            "order_id": resolved_order_id,
+            "hits_by_id": hits_by_id,
+            "handoff": True,
+            "trace": traces,
+        }
+
+    if not res.tool_calls:
+        traces.append(f"bounded_agent[step{next_step}]: 直接收敛生成答复 ({res.latency_ms}ms)")
+        return {
+            "messages": [AIMessage(content=res.content)],
+            "step": next_step,
+            "order_id": resolved_order_id,
+            "hits_by_id": hits_by_id,
+            "reply": res.content,
+            "trace": traces,
+        }
+
+    ai_msg = AIMessage(
+        content=res.content or "",
+        tool_calls=[
+            {
+                "id": tc.get("id", ""),
+                "name": (tc.get("function") or {}).get("name", ""),
+                "args": _safe_parse_json((tc.get("function") or {}).get("arguments")),
+                "type": "tool_call",
+            }
+            for tc in res.tool_calls
+        ],
+    )
+    return {
+        "messages": [ai_msg],
+        "step": next_step,
+        "last_llm_ms": res.latency_ms,
+        "order_id": resolved_order_id,
+        "hits_by_id": hits_by_id,
+        "trace": traces,
+    }
+
+
+def _route_after_agent(state: _ToolAgentState) -> str:
+    msgs = state.get("messages") or []
+    last = msgs[-1] if msgs else None
+    if isinstance(last, AIMessage) and getattr(last, "tool_calls", None):
+        return "tools"
+    return "end"
+
+
+_sub_builder = StateGraph(_ToolAgentState)
+_sub_builder.add_node("agent", _agent_llm_node)
+_sub_builder.add_node("tools", ToolNode(_TOOLS, handle_tool_errors=True))
+_sub_builder.add_edge(START, "agent")
+_sub_builder.add_conditional_edges("agent", _route_after_agent, {"tools": "tools", "end": END})
+_sub_builder.add_edge("tools", "agent")
+_TOOL_AGENT_GRAPH = _sub_builder.compile()
+
+
 async def run_bounded_tool_agent(
     *,
     user_message: str,
@@ -207,8 +430,8 @@ async def run_bounded_tool_agent(
     initial_intent: str,
 ) -> Dict[str, Any]:
     """
-    执行基于 @tool + ToolNode 的有界并发 Tool-Calling 循环（最多 settings.AGENT_MAX_STEPS 轮）：
-    返回字段可直接合并至 LangGraph AgentState。
+    执行基于 LangGraph 子图 (agent <-> ToolNode) 的有界并发 Tool-Calling 循环：
+    返回字段可直接合并至主图 AgentState。
     """
     profile = user_profile or {}
     recent_order = profile.get("recentOrder") if isinstance(profile.get("recentOrder"), dict) else {}
@@ -228,142 +451,56 @@ async def run_bounded_tool_agent(
         current_user_message=user_message,
         max_history=4,
     )
-    messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": _TOOL_AGENT_SYSTEM_PROMPT},
-        *turns,
-        {"role": "user", "content": user_context},
+    initial_messages: List[AnyMessage] = [
+        AIMessage(content=t["content"]) if t["role"] == "assistant" else HumanMessage(content=t["content"])
+        for t in turns
     ]
+    initial_messages.append(HumanMessage(content=user_context))
 
-    ctx = _RequestToolContext(user_profile=profile)
-    tool_config: RunnableConfig = {"configurable": {"user_profile": profile, "tool_ctx": ctx}}
     max_steps = max(1, settings.AGENT_MAX_STEPS)
-    hits_by_id: Dict[str, Hit] = {}
-    resolved_order_id: Optional[str] = None
-    traces: List[str] = []
-    final_reply: Optional[str] = None
-    refund_gate_triggered = False
+    ctx = _RequestToolContext(user_profile=profile)
+    sub_config: RunnableConfig = {
+        "recursion_limit": max(12, max_steps * 3 + 4),
+        "configurable": {"user_profile": profile, "tool_ctx": ctx},
+    }
 
-    def _build_result(
-        *,
-        intent: str = initial_intent,
-        reply: Optional[str] = None,
-        handoff: bool = False,
-    ) -> Dict[str, Any]:
-        sorted_hits = sorted(hits_by_id.values(), key=lambda x: x["score"], reverse=True)[: settings.TOP_K_RETRIEVAL]
-        out: Dict[str, Any] = {
-            "intent": intent,
-            "order_id": resolved_order_id,
-            "hits": sorted_hits,
-            "handoff": handoff,
-            "trace": traces,
-        }
-        if reply is not None:
-            out["reply"] = reply
-        return out
+    final_state = await _TOOL_AGENT_GRAPH.ainvoke(
+        {
+            "messages": initial_messages,
+            "system_prompt": _TOOL_AGENT_SYSTEM_PROMPT,
+            "initial_intent": initial_intent,
+            "intent": initial_intent,
+            "step": 0,
+            "max_steps": max_steps,
+            "last_llm_ms": 0,
+            "order_id": None,
+            "hits_by_id": {},
+            "reply": None,
+            "handoff": False,
+            "trace": [],
+        },
+        config=sub_config,
+    )
 
-    for step in range(1, max_steps + 1):
-        res = await deepseek_client.chat_with_tools(messages, tools=AGENT_TOOLS, tool_choice="auto")
-        if not res.ok:
-            traces.append(f"bounded_agent[step{step}]: LLM 调用失败 ({res.error})，终止循环")
-            break
+    hits_by_id = final_state.get("hits_by_id") or {}
+    sorted_hits = sorted(hits_by_id.values(), key=lambda x: x["score"], reverse=True)[: settings.TOP_K_RETRIEVAL]
+    traces = list(final_state.get("trace") or [])
+    reply = final_state.get("reply")
+    handoff = bool(final_state.get("handoff"))
+    intent = final_state.get("intent") or initial_intent
+    resolved_order_id = final_state.get("order_id")
 
-        if not res.tool_calls:
-            final_reply = res.content
-            traces.append(f"bounded_agent[step{step}]: 直接收敛生成答复 ({res.latency_ms}ms)")
-            break
+    if not reply and not handoff and not (intent == "退款申请与审批" and resolved_order_id):
+        traces.append("bounded_agent[escalation]: 未能收敛有效答复，升级人工坐席兜底")
+        handoff = True
 
-        if res.assistant_message:
-            messages.append(res.assistant_message)
-
-        ai_msg = AIMessage(
-            content=res.content or "",
-            tool_calls=[
-                {
-                    "id": tc.get("id", ""),
-                    "name": (tc.get("function") or {}).get("name", ""),
-                    "args": _safe_parse_json((tc.get("function") or {}).get("arguments")),
-                    "type": "tool_call",
-                }
-                for tc in res.tool_calls
-            ],
-        )
-
-        t_tools = time.perf_counter()
-        try:
-            node_out = await asyncio.wait_for(
-                _TOOL_NODE.ainvoke({"messages": [ai_msg]}, config=tool_config),
-                timeout=settings.AGENT_TOOL_TIMEOUT_SECONDS,
-            )
-            tool_msgs: List[ToolMessage] = list((node_out or {}).get("messages") or [])
-        except asyncio.TimeoutError:
-            tool_msgs = [
-                ToolMessage(
-                    content=json.dumps({"error": "工具执行超时，请基于已有信息作答或建议转人工处理"}, ensure_ascii=False),
-                    tool_call_id=tc["id"],
-                    name=tc["name"],
-                )
-                for tc in ai_msg.tool_calls
-            ]
-        tools_ms = int((time.perf_counter() - t_tools) * 1000)
-
-        tool_labels: List[str] = []
-        for tm in tool_msgs:
-            t_name = getattr(tm, "name", "") or "tool"
-            t_content = tm.content if isinstance(tm.content, str) else json.dumps(tm.content, ensure_ascii=False)
-            tool_labels.append(t_name)
-
-            parsed = _safe_parse_json(t_content)
-            if parsed.get("orderId"):
-                resolved_order_id = parsed["orderId"]
-            for clause in parsed.get("clauses") or []:
-                cid = clause.get("id")
-                if not cid:
-                    continue
-                hit: Hit = {
-                    "id": cid,
-                    "title": clause.get("title", ""),
-                    "score": float(clause.get("score") or 0.0),
-                    "snippet": clause.get("content", ""),
-                }
-                prev = hits_by_id.get(cid)
-                if prev is None or hit["score"] > prev["score"]:
-                    hits_by_id[cid] = hit
-            if parsed.get("refundGate"):
-                refund_gate_triggered = True
-
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tm.tool_call_id,
-                    "content": t_content,
-                }
-            )
-
-        mode_tag = "ToolNode并发" if len(tool_labels) > 1 else "ToolNode调用"
-        traces.append(
-            f"bounded_agent[step{step}]: {mode_tag} [{', '.join(tool_labels)}] (LLM={res.latency_ms}ms, Tools={tools_ms}ms)"
-        )
-
-        if refund_gate_triggered and resolved_order_id:
-            traces.append(
-                f"bounded_agent: 捕获写操作 request_refund_card，移交订单 [{resolved_order_id}] 至 order_refund interrupt() 安全门控"
-            )
-            return _build_result(intent="退款申请与审批")
-
-    if not final_reply and len(messages) > 2:
-        messages.append(
-            {
-                "role": "user",
-                "content": "已达到工具调用步数上限，请立即停止调用任何工具，直接基于上述已获取的事实给出完整准确的最终答复。",
-            }
-        )
-        conv_res = await deepseek_client.chat_with_tools(messages, tools=None, tool_choice=None)
-        if conv_res.ok and conv_res.content:
-            final_reply = conv_res.content
-            traces.append(f"bounded_agent[converge]: 达到 max_steps={max_steps} 步数封顶，强制收敛输出 ({conv_res.latency_ms}ms)")
-
-    if final_reply:
-        return _build_result(reply=final_reply)
-
-    traces.append("bounded_agent[escalation]: 未能收敛有效答复，升级人工坐席兜底")
-    return _build_result(handoff=True)
+    out: Dict[str, Any] = {
+        "intent": intent,
+        "order_id": resolved_order_id,
+        "hits": sorted_hits,
+        "handoff": handoff,
+        "trace": traces,
+    }
+    if reply is not None:
+        out["reply"] = reply
+    return out
