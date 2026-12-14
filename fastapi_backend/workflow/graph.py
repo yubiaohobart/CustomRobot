@@ -4,13 +4,14 @@ LangGraph 状态图组装与编译 (Graph Pipeline Assembly - PostgreSQL 持久�
 """
 
 import asyncio
-from typing import Optional
+from typing import Any, Dict, Optional
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from config import settings
+from core.database import normalize_libpq_pg_url, mask_db_url
 from core.logger import cprint, LogColor
 from .state import AgentState, InputState, OutputState
 from .nodes import (
@@ -99,14 +100,7 @@ customer_service_graph = None
 _init_lock: Optional[asyncio.Lock] = None
 
 
-def get_checkpoint_db_uri() -> str:
-    """将 SQLAlchemy 连接串规范化为 psycopg3/libpq 标准 postgresql:// URI"""
-    uri = settings.DATABASE_URL.strip()
-    if uri.startswith("postgresql+"):
-        return "postgresql://" + uri.split("://", 1)[1]
-    if uri.startswith("postgres://"):
-        return "postgresql://" + uri.split("://", 1)[1]
-    return uri
+_CHECKPOINT_SETUP_LOCK_ID = 20260302
 
 
 async def init_postgres_checkpointer():
@@ -123,23 +117,32 @@ async def init_postgres_checkpointer():
         if customer_service_graph is not None:
             return customer_service_graph
 
-        db_uri = get_checkpoint_db_uri()
-        target_label = db_uri.split("@")[-1] if "@" in db_uri else db_uri
+        db_uri = normalize_libpq_pg_url(settings.DATABASE_URL)
+        target_label = mask_db_url(db_uri)
         pool = AsyncConnectionPool(
             conninfo=db_uri,
             min_size=1,
-            max_size=max(2, settings.DB_POOL_SIZE),
+            max_size=max(2, settings.CHECKPOINT_POOL_SIZE),
             open=False,
             kwargs={
                 "autocommit": True,
                 "prepare_threshold": 0,
                 "row_factory": dict_row,
+                "connect_timeout": 10,
             },
         )
         try:
             await pool.open(wait=True, timeout=15.0)
             saver = AsyncPostgresSaver(pool)
-            await saver.setup()
+            async with pool.connection() as lock_conn:
+                await lock_conn.execute("SELECT pg_advisory_lock(%s)", (_CHECKPOINT_SETUP_LOCK_ID,))
+                try:
+                    await saver.setup()
+                finally:
+                    try:
+                        await lock_conn.execute("SELECT pg_advisory_unlock(%s)", (_CHECKPOINT_SETUP_LOCK_ID,))
+                    except Exception:
+                        pass
 
             _pg_pool = pool
             postgres_saver = saver
@@ -150,7 +153,10 @@ async def init_postgres_checkpointer():
             )
             return customer_service_graph
         except Exception as e:
-            await pool.close()
+            try:
+                await pool.close()
+            except Exception:
+                pass
             _pg_pool = None
             postgres_saver = None
             customer_service_graph = None
@@ -165,11 +171,25 @@ async def get_customer_service_graph():
     return await init_postgres_checkpointer()
 
 
+async def check_checkpointer_health() -> Dict[str, Any]:
+    """轻量探测 LangGraph PostgreSQL Checkpointer 连接池与图状态"""
+    if _pg_pool is None or customer_service_graph is None:
+        return {"healthy": False, "initialized": False}
+    try:
+        async with asyncio.timeout(3.0):
+            async with _pg_pool.connection() as conn:
+                await conn.execute("SELECT 1")
+        return {"healthy": True, "initialized": True}
+    except Exception as exc:
+        return {"healthy": False, "initialized": True, "error": str(exc)}
+
+
 async def close_postgres_checkpointer() -> None:
-    """应用关闭时释放 PostgreSQL Checkpointer 异步连接池"""
-    global _pg_pool, postgres_saver, customer_service_graph
+    """应用关闭时释放 PostgreSQL Checkpointer 异步连接池并重置锁实例"""
+    global _pg_pool, postgres_saver, customer_service_graph, _init_lock
     if _pg_pool is not None:
         await _pg_pool.close()
     _pg_pool = None
     postgres_saver = None
     customer_service_graph = None
+    _init_lock = None

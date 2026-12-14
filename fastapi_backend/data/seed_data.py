@@ -339,7 +339,6 @@ def build_seed_sessions(now: str) -> List[Dict[str, Any]]:
             "summary_memory": "客户王女士（黄金会员，订单 ORD-2026-88992）签收扫地机器人3天，因尺寸不合适想申请7天无理由退货，咨询退货运费是否需要自己出以及退款多久到账。系统已确认黄金会员享免运费补贴。",
             "messages_json": json.dumps(s1_msgs, ensure_ascii=False),
             "metrics_json": json.dumps({"totalTurns": 3, "avgLatencyMs": 320, "avgConfidence": 0.96, "escalatedAt": None}, ensure_ascii=False),
-            "context_snapshot_json": None,
             "latest_transfer_json": None,
             "unread_for_agent": 0,
             "created_at": now,

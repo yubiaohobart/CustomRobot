@@ -1,7 +1,7 @@
 """
 SQLAlchemy 数据库连接与会话管理引擎 (SQLAlchemy Database Engine)
 统一基于 PostgreSQL + Psycopg 3 (postgresql+psycopg://) 驱动，与 LangGraph Checkpointer 共用一套底层驱动。
-管理数据库连接池 (Connection Pool)、Session 会话生命周期与元数据建表。
+管理数据库连接池 (Connection Pool) 与 Session 会话生命周期。
 """
 
 import threading
@@ -28,7 +28,17 @@ def _normalize_sqlalchemy_pg_url(url: str) -> str:
     return cleaned
 
 
-def _mask_db_url(url: str) -> str:
+def normalize_libpq_pg_url(url: str) -> str:
+    """将 SQLAlchemy/postgres 连接串统一规范化为 psycopg3/libpq 标准 postgresql:// URI"""
+    cleaned = url.strip()
+    if cleaned.startswith("postgresql+"):
+        return "postgresql://" + cleaned.split("://", 1)[1]
+    if cleaned.startswith("postgres://"):
+        return "postgresql://" + cleaned.split("://", 1)[1]
+    return cleaned
+
+
+def mask_db_url(url: str) -> str:
     """使用 SQLAlchemy make_url 安全隐藏数据库密码（兼容密码含 @ 字符场景）"""
     try:
         return make_url(url).render_as_string(hide_password=True)
@@ -63,12 +73,18 @@ def get_engine():
             max_overflow=settings.DB_MAX_OVERFLOW,
             pool_pre_ping=True,
             pool_recycle=3600,
+            connect_args={"connect_timeout": 10},
             echo=settings.DB_ECHO,
         )
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
 
-        cprint(f"[SQLAlchemy] 数据库引擎初始化成功，已连接 PostgreSQL ({_mask_db_url(target_url)})", LogColor.GREEN)
+        cprint(f"[SQLAlchemy] 数据库引擎初始化成功，已连接 PostgreSQL ({mask_db_url(target_url)})", LogColor.GREEN)
         return _engine
+
+
+def is_engine_initialized() -> bool:
+    """判断 SQLAlchemy 全局数据库引擎是否处于已初始化状态"""
+    return _engine is not None
 
 
 def get_session_factory():

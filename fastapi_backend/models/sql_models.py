@@ -8,10 +8,9 @@ SQLAlchemy 声明式 ORM 模型定义 (SQLAlchemy Declarative Models)
 5. 转人工审计工单模型 (TransferLogEntity -> transfer_logs)
 """
 
-from datetime import datetime
-from typing import Dict, Any, List
+from typing import Dict, Any
 
-from sqlalchemy import Column, String, Integer, Float, Text, DateTime, Index
+from sqlalchemy import Column, String, Integer, Float, Text, Index
 from core.database import Base
 
 
@@ -24,7 +23,7 @@ class CustomerEntity(Base):
         {"extend_existing": True}
     )
 
-    id = Column(String(64), primary_key=True, index=True, doc="客户ID，如 user_001")
+    id = Column(String(64), primary_key=True, doc="客户ID，如 user_001")
     name = Column(String(64), nullable=False, doc="客户姓名，如 王女士")
     phone = Column(String(32), default="", doc="手机号")
     vip_level = Column(String(32), default="普通会员", doc="会员等级")
@@ -70,7 +69,7 @@ class AgentEntity(Base):
         {"extend_existing": True}
     )
 
-    id = Column(String(64), primary_key=True, index=True, doc="坐席工号，如 agent_101")
+    id = Column(String(64), primary_key=True, doc="坐席工号，如 agent_101")
     name = Column(String(64), nullable=False, doc="坐席姓名")
     title = Column(String(64), nullable=False, doc="岗位职称")
     department = Column(String(128), nullable=False, doc="所属部门")
@@ -115,7 +114,7 @@ class OrderEntity(Base):
         {"extend_existing": True}
     )
 
-    order_id = Column(String(64), primary_key=True, index=True, doc="业务订单号，如 ORD-2026-88992")
+    order_id = Column(String(64), primary_key=True, doc="业务订单号，如 ORD-2026-88992")
     order_sn = Column(String(64), nullable=False, doc="全数字支付流水号")
     user_id = Column(String(64), nullable=False, doc="购买客户ID")
     user_name = Column(String(64), nullable=False, doc="客户姓名")
@@ -173,7 +172,7 @@ class SessionEntity(Base):
         {"extend_existing": True}
     )
 
-    id = Column(String(64), primary_key=True, index=True, doc="会话唯一ID，如 session_user_001")
+    id = Column(String(64), primary_key=True, doc="会话唯一ID，如 session_user_001")
     user_name = Column(String(64), nullable=False, doc="客户昵称")
     status = Column(String(32), default="AI_HANDLING", doc="服务状态")
     assigned_agent = Column(String(64), nullable=True, doc="人工坐席姓名")
@@ -182,7 +181,6 @@ class SessionEntity(Base):
     summary_memory = Column(Text, default="", doc="对话长期记忆摘要")
     messages_json = Column(Text, nullable=False, doc="对话时序消息流 JSON")
     metrics_json = Column(Text, nullable=False, doc="会话性能指标快照 JSON")
-    context_snapshot_json = Column(Text, nullable=True, doc="转接上下文快照 JSON")
     latest_transfer_json = Column(Text, nullable=True, doc="最新转接流水信息 JSON")
     unread_for_agent = Column(Integer, default=0, doc="人工坐席未读标识 (0/1)")
     created_at = Column(String(32), nullable=False, doc="会话创建时间")
@@ -215,7 +213,7 @@ class TransferLogEntity(Base):
         {"extend_existing": True}
     )
 
-    id = Column(String(64), primary_key=True, index=True, doc="工单编号，如 TRF-1710000000-A1B2")
+    id = Column(String(64), primary_key=True, doc="工单编号，如 TRF-1710000000-A1B2")
     session_id = Column(String(64), nullable=False, doc="关联会话ID")
     customer_name = Column(String(64), nullable=False, doc="客户姓名")
     vip_level = Column(String(32), default="普通会员", doc="客户等级")

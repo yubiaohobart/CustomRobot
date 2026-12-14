@@ -62,6 +62,7 @@ class Settings(BaseModel):
     DB_ECHO: bool = os.getenv("DB_ECHO", "false").lower() == "true"
     DB_POOL_SIZE: int = int(os.getenv("DB_POOL_SIZE", "10"))
     DB_MAX_OVERFLOW: int = int(os.getenv("DB_MAX_OVERFLOW", "20"))
+    CHECKPOINT_POOL_SIZE: int = int(os.getenv("CHECKPOINT_POOL_SIZE", "5"))
 
     # 业务决策阈值与模型超时配置
     SIMILARITY_THRESHOLD: float = float(os.getenv("SIMILARITY_THRESHOLD", "0.50"))  # 低于此值分流转人工或低置信度提示

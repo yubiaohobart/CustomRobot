@@ -7,6 +7,7 @@ import re
 import time
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi.responses import JSONResponse
 
 from config import settings, HUMAN_TAKEOVER_STATUSES, DETERMINISTIC_FLOW_CONFIDENCE
 from models.schemas import (
@@ -29,6 +30,7 @@ from services.memory_service import memory_service
 from services.order_service import order_service
 from services.websocket_manager import ws_manager, build_ws_event
 from workflow.runner import run_customer_service_graph
+from workflow.graph import check_checkpointer_health
 from core.session_lock import acquire_session_lock
 from services.storage_service import storage_service
 from core.logger import log, cprint, LogColor
@@ -191,21 +193,39 @@ async def get_storage_status_endpoint():
 @router.get("/health")
 async def health_check():
     """系统健康检查与引擎状态探测"""
-    docs, ollama_info = await asyncio.gather(
+    docs, ollama_info, db_health, cp_health = await asyncio.gather(
         asyncio.to_thread(qdrant_store.list_all_documents),
         asyncio.to_thread(bge_m3_engine.get_status),
+        asyncio.to_thread(storage_service.get_health_summary),
+        check_checkpointer_health(),
     )
     docs_count = len(docs)
-    return {
-        "status": "ok",
+    if settings.QDRANT_HOST:
+        vdb_desc = f"Qdrant 远程服务 ({settings.QDRANT_HOST}:{settings.QDRANT_PORT}, 集合={settings.QDRANT_COLLECTION}, 切片数={docs_count})"
+    elif settings.QDRANT_LOCATION == ":memory:":
+        vdb_desc = f"Qdrant In-Memory (:memory: 纯内存模式, 无需 Docker 部署, 集合={settings.QDRANT_COLLECTION}, 切片数={docs_count})"
+    else:
+        vdb_desc = f"Qdrant 本地持久化 ({settings.QDRANT_LOCATION}, 集合={settings.QDRANT_COLLECTION}, 切片数={docs_count})"
+
+    db_ok = bool(db_health.get("healthy"))
+    cp_ok = bool(cp_health.get("healthy"))
+    overall_ok = db_ok and cp_ok
+
+    payload = {
+        "status": "ok" if overall_ok else "degraded",
         "app": settings.APP_NAME,
         "version": settings.VERSION,
         "llm_engine": f"DeepSeek ({settings.DEEPSEEK_MODEL})",
         "vector_engine": f"本地 Ollama (模型={settings.OLLAMA_EMBED_MODEL}, 端点={settings.OLLAMA_BASE_URL}, 维度={settings.EMBEDDING_DIM})",
         "ollama_status": ollama_info,
-        "vector_database": f"Qdrant In-Memory (:memory: 纯内存模式, 无需 Docker 部署, 集合={settings.QDRANT_COLLECTION}, 切片数={docs_count})",
-        "active_sessions": len(memory_service.list_sessions())
+        "vector_database": vdb_desc,
+        "database": db_health,
+        "checkpointer": cp_health,
+        "active_sessions": int(db_health.get("active_sessions", 0)),
     }
+    if not overall_ok:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(req: ChatRequest):

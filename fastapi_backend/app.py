@@ -7,6 +7,7 @@ import asyncio
 import sys
 import os
 from contextlib import asynccontextmanager
+from typing import Optional
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
@@ -69,32 +70,33 @@ async def lifespan(app: FastAPI):
     cprint.startup_item("默认知识库:", "XX商城售后服务与退换货政策（2026版）", LogColor.WHITE)
     cprint.divider("=", 68, LogColor.BRIGHT_CYAN)
 
-    # 初始化 PostgreSQL 业务表结构与初始种子数据
-    storage_service.init_database()
-
-    # 确保 Qdrant 集合就绪并执行内容哈希增量同步，同步预热 L1 语义路由锚点向量
-    await asyncio.to_thread(qdrant_store.init_collection_with_faq)
-    cprint.success("Qdrant 向量知识库初始化完成，FAQ 语义切片已同步！")
-    if await asyncio.to_thread(intent_service.warm_up):
-        cprint.success("Intent L1 BGE-M3 语义路由锚点已预热！")
-
-    # 初始化 LangGraph PostgreSQL Checkpointer（自动建表并绑定连接池）
-    await init_postgres_checkpointer()
-    cprint.success("LangGraph PostgreSQL Checkpointer 已就绪（状态与中断断点固化存储）！")
-
-    cprint(f"🌐 服务监听地址: http://{settings.FASTAPI_HOST}:{settings.FASTAPI_PORT}", LogColor.BRIGHT_CYAN)
-    cprint(f"📖 Swagger 交互文档: http://{settings.FASTAPI_HOST}:{settings.FASTAPI_PORT}/docs\n", LogColor.BRIGHT_CYAN)
-    
-    prune_task = asyncio.create_task(_ws_prune_loop())
-
+    prune_task: Optional[asyncio.Task] = None
     try:
+        # 初始化 PostgreSQL 业务表结构与初始种子数据（放到线程池避免阻塞事件循环）
+        await asyncio.to_thread(storage_service.init_database)
+
+        # 确保 Qdrant 集合就绪并执行内容哈希增量同步，同步预热 L1 语义路由锚点向量
+        await asyncio.to_thread(qdrant_store.init_collection_with_faq)
+        cprint.success("Qdrant 向量知识库初始化完成，FAQ 语义切片已同步！")
+        if await asyncio.to_thread(intent_service.warm_up):
+            cprint.success("Intent L1 BGE-M3 语义路由锚点已预热！")
+
+        # 初始化 LangGraph PostgreSQL Checkpointer（自动建表并绑定连接池）
+        await init_postgres_checkpointer()
+        cprint.success("LangGraph PostgreSQL Checkpointer 已就绪（状态与中断断点固化存储）！")
+
+        cprint(f"🌐 服务监听地址: http://{settings.FASTAPI_HOST}:{settings.FASTAPI_PORT}", LogColor.BRIGHT_CYAN)
+        cprint(f"📖 Swagger 交互文档: http://{settings.FASTAPI_HOST}:{settings.FASTAPI_PORT}/docs\n", LogColor.BRIGHT_CYAN)
+
+        prune_task = asyncio.create_task(_ws_prune_loop())
         yield
     finally:
-        prune_task.cancel()
-        try:
-            await prune_task
-        except asyncio.CancelledError:
-            pass
+        if prune_task is not None:
+            prune_task.cancel()
+            try:
+                await prune_task
+            except asyncio.CancelledError:
+                pass
         cprint.warning("服务正常关闭中，释放连接池与 HTTP 客户端资源...")
         await deepseek_client.close()
         await close_session_lock_redis()

@@ -8,7 +8,7 @@ import json
 import threading
 import datetime
 from typing import Dict, Any, List, Optional
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from core.logger import log, cprint, LogColor
 from config import settings
@@ -20,6 +20,8 @@ from data.seed_data import (
 )
 from core.database import (
     get_engine,
+    is_engine_initialized,
+    mask_db_url,
     db_session_scope,
     Base,
     POSTGRES_URL,
@@ -48,6 +50,9 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_PG_INIT_ADVISORY_LOCK_ID = 20260301
+
+
 class StorageService:
     """基于 SQLAlchemy ORM 与 PostgreSQL 的持久化中台服务"""
 
@@ -56,21 +61,26 @@ class StorageService:
         self._initialized = False
 
     def init_database(self) -> None:
-        """幂等初始化数据表结构与初始种子数据（在 FastAPI lifespan 启动阶段显式触发）"""
-        if self._initialized:
+        """幂等初始化数据表结构与初始种子数据（带 PG 事务级咨询锁，多 worker 启动安全）"""
+        if self._initialized and is_engine_initialized():
             return
 
         with self._lock:
-            if self._initialized:
+            if self._initialized and is_engine_initialized():
                 return
             engine = get_engine()
-            Base.metadata.create_all(bind=engine)
+            with engine.begin() as conn:
+                conn.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                    {"lock_id": _PG_INIT_ADVISORY_LOCK_ID},
+                )
+                Base.metadata.create_all(bind=conn)
+                self._seed_initial_data(conn)
             cprint("[StorageService] SQLAlchemy ORM 架构初始化完毕，当前方言引擎: postgresql", LogColor.GREEN)
-            self._seed_initial_data()
             self._initialized = True
 
-    def _seed_initial_data(self) -> None:
-        """空表时使用 PostgreSQL ON CONFLICT DO NOTHING 幂等写入初始演示数据（多 worker 启动安全）"""
+    def _seed_initial_data(self, conn) -> None:
+        """空表时使用 PostgreSQL ON CONFLICT DO NOTHING 幂等写入初始演示数据"""
         now = _now_str()
         seed_specs = (
             (CustomerEntity, CustomerEntity.id, build_seed_customers, "客户画像数据 (CustomerEntity)"),
@@ -78,15 +88,14 @@ class StorageService:
             (OrderEntity, OrderEntity.order_id, build_seed_orders, "订单数据 (OrderEntity)"),
             (SessionEntity, SessionEntity.id, build_seed_sessions, "会话数据 (SessionEntity)"),
         )
-        with db_session_scope() as session:
-            for model_cls, pk_col, builder_fn, label in seed_specs:
-                count = session.query(func.count(pk_col)).scalar() or 0
-                if count == 0:
-                    rows = builder_fn(now)
-                    if rows:
-                        stmt = pg_insert(model_cls.__table__).values(rows).on_conflict_do_nothing()
-                        session.execute(stmt)
-                        cprint(f"[StorageService] 成功播种初始化{label}", LogColor.CYAN)
+        for model_cls, pk_col, builder_fn, label in seed_specs:
+            count = conn.execute(select(func.count(pk_col))).scalar() or 0
+            if count == 0:
+                rows = builder_fn(now)
+                if rows:
+                    stmt = pg_insert(model_cls.__table__).values(rows).on_conflict_do_nothing()
+                    conn.execute(stmt)
+                    cprint(f"[StorageService] 成功播种初始化{label}", LogColor.CYAN)
 
     # ==================== 1. 客户模型 CRUD (SQLAlchemy ORM) ====================
     def list_customers(self) -> List[Dict[str, Any]]:
@@ -366,18 +375,40 @@ class StorageService:
             return entity.to_dict()
 
     def clear_sessions_and_transfers(self) -> None:
-        """清空会话与转接日志表（专供测试夹具在用例前后重置持久化状态）"""
-        engine = get_engine()
-        Base.metadata.create_all(bind=engine)
+        """清空会话、转接日志及 LangGraph 断点表（专供测试夹具在用例前后重置持久化状态）"""
+        self.init_database()
         with db_session_scope() as session:
             session.query(TransferLogEntity).delete()
             session.query(SessionEntity).delete()
+            for tbl in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+                exists = session.execute(text("SELECT to_regclass(:tbl)"), {"tbl": tbl}).scalar()
+                if exists is not None:
+                    session.execute(text(f"DELETE FROM {tbl}"))
 
     # ==================== 6. 存储引擎状态探测 ====================
+    def get_health_summary(self) -> Dict[str, Any]:
+        """轻量探测 PostgreSQL 连通性与会话数（避免全表反序列化 sessions 大字段）"""
+        try:
+            with db_session_scope() as session:
+                session.execute(text("SELECT 1"))
+                active_sessions = session.execute(select(func.count(SessionEntity.id))).scalar() or 0
+                return {
+                    "healthy": True,
+                    "dialect": "postgresql",
+                    "active_sessions": int(active_sessions),
+                }
+        except Exception as exc:
+            return {
+                "healthy": False,
+                "dialect": "postgresql",
+                "active_sessions": 0,
+                "error": str(exc),
+            }
+
     def get_storage_status(self) -> Dict[str, Any]:
         """返回当前关系型数据库与 SQLAlchemy ORM 运行状态指标（单次聚合统计 5 张表）"""
         with db_session_scope() as session:
-            target_pg = POSTGRES_URL.split("@")[-1] if "@" in POSTGRES_URL else POSTGRES_URL
+            target_pg = mask_db_url(POSTGRES_URL)
 
             counts_row = session.execute(
                 select(
